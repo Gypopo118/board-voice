@@ -295,6 +295,21 @@ class KeyboardCanvasRenderTest {
     }
 
     @Test
+    fun clipboardHeaderEnterActsAsKeyboardEnter() {
+        val view = createView()
+        view.setClipboard(listOf("Текст из буфера"))
+        view.toggleClipboard()
+        val log = mutableListOf<String>()
+        view.listener = RecordingListener(log)
+
+        val enter = view.clipboardEnterHitBounds()
+        tap(view, enter.centerX(), enter.centerY())
+
+        assertTrue("Enter tap was not delivered: $log", log.contains("action:ENTER"))
+        assertTrue("the clipboard should stay open for further insertions", view.clipboardOpen)
+    }
+
+    @Test
     fun capitalsAreLargerAndShiftedDown() {
         val view = createView()
         val density = view.resources.displayMetrics.density

@@ -107,6 +107,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
     /** Copy of the current cancel-recording hit target; exposed for tests and accessibility tools. */
     fun voiceCancelHitBounds(): RectF = RectF(voiceCancelHitRect)
 
+    /** Bounds of the Enter button in the clipboard header; exposed for the layout tests. */
+    internal fun clipboardEnterHitBounds(): RectF = RectF(clipboardEnterRect)
+
     /** Bounds of one suggestion slot; exposed for tests that tap the real layout. */
     internal fun suggestionHitBounds(index: Int): RectF =
         if (index in suggestionRects.indices) RectF(suggestionRects[index]) else RectF()
@@ -370,6 +373,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private val voiceCancelHitRect = RectF()
     private val toolGlyphRect = RectF()
     private val clipboardHeader = RectF()
+    private val clipboardEnterRect = RectF()
     private val clipboardViewport = RectF()
     private val clipboardRowRect = RectF()
     private val clearStatus = Runnable {
@@ -621,6 +625,13 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
         buildSwipeLayout()
         clipboardHeader.set(side, metrics.top, width - side, metrics.top + metrics.toolbar)
+        val enterSize = dp(34f)
+        clipboardEnterRect.set(
+            clipboardHeader.right - dp(2f) - enterSize,
+            clipboardHeader.centerY() - enterSize / 2f,
+            clipboardHeader.right - dp(2f),
+            clipboardHeader.centerY() + enterSize / 2f
+        )
         clipboardViewport.set(side, clipboardHeader.bottom + metrics.gap, width - side, height - metrics.bottom)
         updateClipboardScrollBounds()
         buildSuggestionLabels()
@@ -1167,6 +1178,10 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private fun drawClipboard(canvas: Canvas) {
         canvas.drawRoundRect(clipboardHeader, dp(8f), dp(8f), functionPaint)
         drawClipboardBackIcon(canvas)
+        // Same return-arrow glyph as the keyboard's Enter key, so a copied value can be submitted
+        // without leaving the clipboard panel.
+        iconPaint.strokeWidth = dp(2f)
+        drawEnterGlyph(canvas, clipboardEnterRect, COLOR_TEXT)
 
         if (clipboardItems.isEmpty()) {
             labelPaint.color = COLOR_MUTED
@@ -1869,7 +1884,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 val x = event.getX(index)
                 val y = event.getY(index)
                 if (!clipboardScrolling) {
-                    if (clipboardHeader.contains(x, y)) {
+                    if (clipboardEnterRect.contains(x, y)) {
+                        // Enter in the clipboard header is the same action as the keyboard key:
+                        // the field receives its IME action or a newline, without going back.
+                        listener?.onKeyAction(Key("", action = Action.ENTER))
+                    } else if (clipboardHeader.contains(x, y)) {
                         toggleClipboard()
                     } else {
                         val item = clipboardItemAt(y)
