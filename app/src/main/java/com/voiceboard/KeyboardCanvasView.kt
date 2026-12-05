@@ -107,6 +107,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
     /** Copy of the current cancel-recording hit target; exposed for tests and accessibility tools. */
     fun voiceCancelHitBounds(): RectF = RectF(voiceCancelHitRect)
 
+    /** Bounds of the AC button in the clipboard header; exposed for the layout tests. */
+    internal fun clipboardAcHitBounds(): RectF = RectF(clipboardAcRect)
+
     /** Bounds of the Enter button in the clipboard header; exposed for the layout tests. */
     internal fun clipboardEnterHitBounds(): RectF = RectF(clipboardEnterRect)
 
@@ -373,6 +376,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private val voiceCancelHitRect = RectF()
     private val toolGlyphRect = RectF()
     private val clipboardHeader = RectF()
+    private val clipboardAcRect = RectF()
     private val clipboardEnterRect = RectF()
     private val clipboardViewport = RectF()
     private val clipboardRowRect = RectF()
@@ -625,12 +629,22 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
         buildSwipeLayout()
         clipboardHeader.set(side, metrics.top, width - side, metrics.top + metrics.toolbar)
-        val enterSize = dp(34f)
+        // The AC and Enter targets sit at the same inset from their respective edges, leaving the
+        // centered back/keyboard glyph clear and keeping both actions away from the screen bezel.
+        val actionSize = dp(36f)
+        val actionInset = dp(12f)
+        val actionCenterY = clipboardHeader.centerY()
+        clipboardAcRect.set(
+            clipboardHeader.left + actionInset,
+            actionCenterY - actionSize / 2f,
+            clipboardHeader.left + actionInset + actionSize,
+            actionCenterY + actionSize / 2f
+        )
         clipboardEnterRect.set(
-            clipboardHeader.right - dp(2f) - enterSize,
-            clipboardHeader.centerY() - enterSize / 2f,
-            clipboardHeader.right - dp(2f),
-            clipboardHeader.centerY() + enterSize / 2f
+            clipboardHeader.right - actionInset - actionSize,
+            actionCenterY - actionSize / 2f,
+            clipboardHeader.right - actionInset,
+            actionCenterY + actionSize / 2f
         )
         clipboardViewport.set(side, clipboardHeader.bottom + metrics.gap, width - side, height - metrics.bottom)
         updateClipboardScrollBounds()
@@ -1175,9 +1189,23 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
     }
 
+    /** AC in the clipboard header: clears the field and lets the user paste another value. */
+    private fun drawClipboardAc(canvas: Canvas) {
+        labelPaint.color = COLOR_TEXT
+        labelPaint.textAlign = Paint.Align.CENTER
+        labelPaint.textSize = dp(17f)
+        canvas.drawText(
+            "AC",
+            clipboardAcRect.centerX(),
+            baseline(clipboardAcRect.centerY(), labelPaint.textSize),
+            labelPaint
+        )
+    }
+
     private fun drawClipboard(canvas: Canvas) {
         canvas.drawRoundRect(clipboardHeader, dp(8f), dp(8f), functionPaint)
         drawClipboardBackIcon(canvas)
+        drawClipboardAc(canvas)
         // Same return-arrow glyph as the keyboard's Enter key, so a copied value can be submitted
         // without leaving the clipboard panel.
         iconPaint.strokeWidth = dp(2f)
@@ -1884,7 +1912,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 val x = event.getX(index)
                 val y = event.getY(index)
                 if (!clipboardScrolling) {
-                    if (clipboardEnterRect.contains(x, y)) {
+                    if (clipboardAcRect.contains(x, y)) {
+                        // AC is the same action as the toolbar key: clear the active field while
+                        // staying in the clipboard panel to paste a different value.
+                        listener?.onKeyAction(Key("AC", action = Action.AC))
+                    } else if (clipboardEnterRect.contains(x, y)) {
                         // Enter in the clipboard header is the same action as the keyboard key:
                         // the field receives its IME action or a newline, without going back.
                         listener?.onKeyAction(Key("", action = Action.ENTER))

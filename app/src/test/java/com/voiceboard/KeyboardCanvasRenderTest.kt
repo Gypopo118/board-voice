@@ -310,6 +310,32 @@ class KeyboardCanvasRenderTest {
     }
 
     @Test
+    fun clipboardHeaderAcClearsTheFieldAndStaysOpen() {
+        val view = createView()
+        view.setClipboard(listOf("Текст из буфера"))
+        view.toggleClipboard()
+        val log = mutableListOf<String>()
+        view.listener = RecordingListener(log)
+
+        val ac = view.clipboardAcHitBounds()
+        tap(view, ac.centerX(), ac.centerY())
+
+        assertTrue("AC tap was not delivered: $log", log.contains("action:AC"))
+        assertTrue("the clipboard should stay open to paste another value", view.clipboardOpen)
+    }
+
+    @Test
+    fun clipboardActionsAreSymmetricAtTheHeaderEdges() {
+        val view = createView()
+        val ac = view.clipboardAcHitBounds()
+        val enter = view.clipboardEnterHitBounds()
+
+        assertEquals(ac.left, view.width - enter.right, 1f)
+        assertTrue("Enter must not touch the right screen edge", enter.right < view.width - 8f)
+        assertTrue("AC must not touch the left screen edge", ac.left > 8f)
+    }
+
+    @Test
     fun capitalsAreLargerAndShiftedDown() {
         val view = createView()
         val density = view.resources.displayMetrics.density
