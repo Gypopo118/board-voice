@@ -3,10 +3,12 @@ package com.voiceboard
 import android.text.InputType
 import android.view.ContextThemeWrapper
 import android.view.LayoutInflater
+import android.view.View
 import android.view.ViewGroup
 import com.google.android.material.textfield.TextInputEditText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -53,5 +55,14 @@ class SettingsLayoutTest {
             )
             assertFalse("a single-line field cannot show a long prompt", field.isSingleLine)
         }
+
+        assertNotNull(
+            "the main prompt needs its reset-to-default button",
+            root.findViewById<View>(R.id.btnResetPrompt)
+        )
+        assertNotNull(
+            "the magic prompt needs its reset-to-default button",
+            root.findViewById<View>(R.id.btnResetMagicPrompt)
+        )
     }
 }
