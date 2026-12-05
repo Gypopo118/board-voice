@@ -218,7 +218,6 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private val fadingTrails = ArrayList<SwipeTrail>()
     private var trailTickerRunning = false
 
-    private val clipboardBack = context.getString(R.string.clipboard_back)
     private val clipboardEmpty = context.getString(R.string.clipboard_empty)
     private val spaceRu = context.getString(R.string.key_space_ru)
     private val spaceEn = context.getString(R.string.key_space_en)
@@ -1113,17 +1112,61 @@ class KeyboardCanvasView(context: Context) : View(context) {
         )
     }
 
+    /**
+     * Back affordance of the clipboard panel: a left arrow followed by a rounded keyboard glyph.
+     * It replaces the old text label, which competed with the clipboard entries, and still keeps
+     * the whole header as the tap target.
+     */
+    private fun drawClipboardBackIcon(canvas: Canvas) {
+        val centerY = clipboardHeader.centerY()
+        val arrowWidth = dp(18f)
+        val keyboardWidth = dp(28f)
+        val keyboardHeight = dp(18f)
+        val gap = dp(10f)
+        val totalWidth = arrowWidth + gap + keyboardWidth
+        val left = clipboardHeader.centerX() - totalWidth / 2f
+
+        iconPaint.color = COLOR_TEXT
+        iconPaint.strokeWidth = dp(2f)
+        iconPath.rewind()
+        val arrowRight = left + arrowWidth
+        iconPath.moveTo(arrowRight, centerY)
+        iconPath.lineTo(left, centerY)
+        iconPath.moveTo(left, centerY)
+        iconPath.lineTo(left + dp(6f), centerY - dp(5f))
+        iconPath.moveTo(left, centerY)
+        iconPath.lineTo(left + dp(6f), centerY + dp(5f))
+        canvas.drawPath(iconPath, iconPaint)
+
+        val keyboardLeft = left + arrowWidth + gap
+        val keyboard = RectF(
+            keyboardLeft,
+            centerY - keyboardHeight / 2f,
+            keyboardLeft + keyboardWidth,
+            centerY + keyboardHeight / 2f
+        )
+        canvas.drawRoundRect(keyboard, dp(4f), dp(4f), iconPaint)
+
+        iconFillPaint.color = COLOR_TEXT
+        val columns = 4
+        val rows = 3
+        val insetX = dp(4.5f)
+        val insetY = dp(4f)
+        val usableWidth = keyboard.width() - insetX * 2f
+        val usableHeight = keyboard.height() - insetY * 2f
+        val dotRadius = dp(1.3f)
+        for (row in 0 until rows) {
+            for (column in 0 until columns) {
+                val x = keyboard.left + insetX + usableWidth * (column + 0.5f) / columns
+                val y = keyboard.top + insetY + usableHeight * (row + 0.5f) / rows
+                canvas.drawCircle(x, y, dotRadius, iconFillPaint)
+            }
+        }
+    }
+
     private fun drawClipboard(canvas: Canvas) {
         canvas.drawRoundRect(clipboardHeader, dp(8f), dp(8f), functionPaint)
-        labelPaint.textAlign = Paint.Align.CENTER
-        labelPaint.textSize = dp(15f)
-        labelPaint.color = COLOR_TEXT
-        canvas.drawText(
-            clipboardBack,
-            clipboardHeader.centerX(),
-            baseline(clipboardHeader.centerY(), labelPaint.textSize),
-            labelPaint
-        )
+        drawClipboardBackIcon(canvas)
 
         if (clipboardItems.isEmpty()) {
             labelPaint.color = COLOR_MUTED

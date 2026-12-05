@@ -60,6 +60,9 @@ class SettingsActivity : AppCompatActivity() {
         binding.btnResetPrompt.setOnClickListener {
             binding.etPrompt.setText(getString(R.string.default_prompt))
         }
+        binding.btnResetMagicPrompt.setOnClickListener {
+            binding.etMagicPrompt.setText(getString(R.string.magic_prompt))
+        }
         binding.btnCheckKeys.setOnClickListener {
             save()
             checkKeys()
@@ -93,6 +96,7 @@ class SettingsActivity : AppCompatActivity() {
         binding.swDeepseek.isChecked = Prefs.useDeepseek(this)
         binding.swAutoSpace.isChecked = Prefs.autoSpace(this)
         binding.etPrompt.setText(Prefs.prompt(this))
+        binding.etMagicPrompt.setText(Prefs.magicPrompt(this))
 
         val index = languageCodes.indexOf(Prefs.language(this)).coerceAtLeast(0)
         binding.etLanguage.setText(languageLabel(index), false)
@@ -120,6 +124,7 @@ class SettingsActivity : AppCompatActivity() {
             .putBoolean(Prefs.AUTO_SPACE, binding.swAutoSpace.isChecked)
             .putString(Prefs.LANGUAGE, languageCodes[index])
             .putString(Prefs.PROMPT, binding.etPrompt.text.toString().trim())
+            .putString(Prefs.MAGIC_PROMPT, binding.etMagicPrompt.text.toString().trim())
             .apply()
     }
 

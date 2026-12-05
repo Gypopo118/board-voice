@@ -1455,7 +1455,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         keyboard.showStatus(getString(R.string.status_magic_running), false, 0L)
         val session = inputSession
         val model = Prefs.deepseekModel(this)
-        val prompt = getString(R.string.magic_prompt)
+        val prompt = Prefs.magicPrompt(this)
         magicJob = scope.launch {
             try {
                 val corrected = withContext(Dispatchers.IO) {

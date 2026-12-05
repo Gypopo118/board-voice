@@ -25,6 +25,7 @@ object Prefs {
     const val LANGUAGE = "language"
     const val AUTO_SPACE = "auto_space"
     const val PROMPT = "prompt"
+    const val MAGIC_PROMPT = "magic_prompt"
 
     const val DEFAULT_GROQ_MODEL = "whisper-large-v3-turbo"
     const val DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
@@ -81,9 +82,28 @@ object Prefs {
 
     fun language(context: Context): String = get(context).getString(LANGUAGE, "auto").orEmpty()
 
-    fun prompt(context: Context): String =
-        get(context).getString(PROMPT, null)?.takeIf { it.isNotBlank() }
-            ?: context.getString(R.string.default_prompt)
+    /**
+     * Prompt for the post-Whisper pass. SettingsActivity saves the box on every pause, so an
+     * untouched installation may still hold the previous shipped default; replace exactly that
+     * text with the new default, but never touch a prompt the user actually edited.
+     */
+    fun prompt(context: Context): String {
+        val prefs = get(context)
+        val stored = prefs.getString(PROMPT, null)?.takeIf { it.isNotBlank() }
+            ?: return context.getString(R.string.default_prompt)
+        val legacy = context.getString(R.string.legacy_default_prompt)
+        if (stored == legacy) {
+            val updated = context.getString(R.string.default_prompt)
+            prefs.edit().putString(PROMPT, updated).apply()
+            return updated
+        }
+        return stored
+    }
+
+    /** Prompt for the magic-wand button; keeps the shipped text until the user edits it. */
+    fun magicPrompt(context: Context): String =
+        get(context).getString(MAGIC_PROMPT, null)?.takeIf { it.isNotBlank() }
+            ?: context.getString(R.string.magic_prompt)
 
     fun useDeepseek(context: Context): Boolean = get(context).getBoolean(USE_DEEPSEEK, true)
 
