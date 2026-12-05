@@ -57,12 +57,6 @@ class SettingsActivity : AppCompatActivity() {
                 requestMic.launch(Manifest.permission.RECORD_AUDIO)
             }
         }
-        binding.btnResetPrompt.setOnClickListener {
-            binding.etPrompt.setText(getString(R.string.default_prompt))
-        }
-        binding.btnResetMagicPrompt.setOnClickListener {
-            binding.etMagicPrompt.setText(getString(R.string.magic_prompt))
-        }
         binding.btnCheckKeys.setOnClickListener {
             save()
             checkKeys()

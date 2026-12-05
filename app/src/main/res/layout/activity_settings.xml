@@ -231,18 +231,8 @@
                 android:layout_height="wrap_content"
                 android:gravity="top|start"
                 android:inputType="textMultiLine|textCapSentences"
-                android:minLines="4"
-                android:maxLines="10"
-                android:scrollbars="vertical" />
+                android:minLines="4" />
         </com.google.android.material.textfield.TextInputLayout>
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnResetPrompt"
-            style="@style/Widget.Material3.Button.TextButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text="@string/btn_reset_prompt" />
 
         <TextView
             android:layout_width="wrap_content"
@@ -272,18 +262,8 @@
                 android:layout_height="wrap_content"
                 android:gravity="top|start"
                 android:inputType="textMultiLine|textCapSentences"
-                android:minLines="4"
-                android:maxLines="10"
-                android:scrollbars="vertical" />
+                android:minLines="4" />
         </com.google.android.material.textfield.TextInputLayout>
-
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnResetMagicPrompt"
-            style="@style/Widget.Material3.Button.TextButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text="@string/btn_reset_magic_prompt" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnSave"
