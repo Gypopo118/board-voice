@@ -150,9 +150,12 @@ class SwipeLexicon private constructor(
 /**
  * SHARK2-inspired decoder with a weighted DTW shape channel.
  *
- * The lifted finger path is resampled, compared to the normalized key-centre polyline of each
- * candidate, combined with soft start/end anchor probabilities, velocity/dwell and curvature
- * weights, a length prior and the dictionary frequency prior.
+ * The lifted finger path is resampled and compared to the key-centre polyline of each candidate
+ * twice: as a normalized shape and by absolute position in key units, so a small zigzag in the
+ * wrong part of the keyboard no longer matches. The score adds soft start/end anchor
+ * probabilities, velocity/dwell and curvature weights, a length prior, the dictionary frequency
+ * prior and, when given, a language [Context]: how well the word follows the previous one and how
+ * often the user picks it. The user's own words are decoded as candidates too.
  *
  * Consecutive doubled letters are still collapsed on the reference path (a finger cannot produce a
  * second corner for "сс" in "класс"), but the length prior allows extra path length for candidates
@@ -161,6 +164,22 @@ class SwipeLexicon private constructor(
 class SwipeEngine {
 
     data class Result(val word: String, val frequency: Int, val score: Float)
+
+    /**
+     * Language context for one decode: a log-scaled bonus for words that usually follow the
+     * previous word or that the user picks often (keys are lowercase, ё folded to е), and the
+     * user's own words that are not in the shipped dictionary.
+     */
+    class Context(
+        val bonus: Map<String, Float> = emptyMap(),
+        val extraWords: List<String> = emptyList()
+    ) {
+        fun bonusFor(word: String, russian: Boolean): Float {
+            if (bonus.isEmpty()) return 0f
+            val key = word.lowercase().let { if (russian) it.replace('ё', 'е') else it }
+            return bonus[key] ?: 0f
+        }
+    }
 
     /** Geometry-only entry point kept for tests and old callers. */
     fun decode(
@@ -174,7 +193,8 @@ class SwipeEngine {
         gesture: SwipeGesture,
         layout: SwipeLayout,
         lexicon: SwipeLexicon,
-        limit: Int = 3
+        limit: Int = 3,
+        context: Context? = null
     ): List<Result> {
         if (gesture.pointCount < 2 || limit <= 0) return emptyList()
         val rawPath = gesture.path
@@ -191,6 +211,7 @@ class SwipeEngine {
         fillTangents(userRaw, POINT_COUNT, userTangents)
         val userWeights = pointWeights(userRaw, POINT_COUNT, userTimes, userTangents)
         val userLength = polylineLength(rawPath, rawCount)
+        val userKeys = toKeyUnits(userRaw, layout)
         val letterEvidence = letterEvidence(gesture, layout)
 
         val startX = rawPath[0]
@@ -201,8 +222,22 @@ class SwipeEngine {
         val lastLetters = layout.nearestLetters(endX, endY, 3)
         if (firstLetters.isEmpty() || lastLetters.isEmpty()) return emptyList()
 
-        val candidates = lexicon.candidateIndices(firstLetters, lastLetters)
+        val extraWords = context?.extraWords.orEmpty().filter {
+            matchesAnchors(it, firstLetters, lastLetters, lexicon.russian)
+        }
+        val dictionaryCandidates = lexicon.candidateIndices(firstLetters, lastLetters)
+        val candidates = if (extraWords.isEmpty()) dictionaryCandidates else {
+            IntArray(dictionaryCandidates.size + extraWords.size).also { all ->
+                System.arraycopy(dictionaryCandidates, 0, all, 0, dictionaryCandidates.size)
+                for (index in extraWords.indices) all[dictionaryCandidates.size + index] = -1 - index
+            }
+        }
         if (candidates.isEmpty()) return emptyList()
+        fun wordOf(candidate: Int): String =
+            if (candidate >= 0) lexicon.words[candidate] else extraWords[-1 - candidate]
+        fun priorOf(candidate: Int, word: String): Float =
+            (if (candidate >= 0) frequencyPrior(lexicon, candidate) else USER_WORD_PRIOR) +
+                (context?.bonusFor(word, lexicon.russian) ?: 0f) * CONTEXT_WEIGHT / FREQUENCY_WEIGHT
         val visitedKeyCount = letterEvidence.values.count { it >= KEY_EVIDENCE_THRESHOLD }
 
         val idealKeys = FloatArray(SwipeLexicon.MAX_WORD_LENGTH * 2)
@@ -210,6 +245,7 @@ class SwipeEngine {
         val idealNorm = FloatArray(POINT_COUNT * 2)
         val idealTangents = Tangents()
         val idealWeights = idealPointWeights()
+        val idealKeyUnits = FloatArray(POINT_COUNT * 2)
 
         // Pass 1: cheap mean-distance prefilter over every candidate. It keeps the expensive DTW
         // pass bounded even when first/last buckets contain several thousand word forms.
@@ -217,7 +253,7 @@ class SwipeEngine {
         val order = ArrayList<Int>(candidates.size)
         for (position in candidates.indices) {
             val candidate = candidates[position]
-            val word = lexicon.words[candidate]
+            val word = wordOf(candidate)
             val coverage = coveragePenalty(word, letterEvidence, lexicon.russian)
             // Cheap letter-lattice prefilter: a word whose letters mostly lie far from the path,
             // or which is much longer than the number of keys the finger actually passed near,
@@ -233,17 +269,20 @@ class SwipeEngine {
             if (normalize(idealRaw, POINT_COUNT, idealNorm) == null) continue
 
             val cheapShape = meanDistance(userNorm, idealNorm)
+            fillKeyUnits(idealRaw, layout, idealKeyUnits)
+            val cheapPath = meanDistance(userKeys, idealKeyUnits)
             val location = anchorLocation(
                 startX, startY, endX, endY,
                 idealKeys[0], idealKeys[1],
                 idealKeys[(keyCount - 1) * 2], idealKeys[(keyCount - 1) * 2 + 1],
                 layout
             )
-            val frequencyPrior = frequencyPrior(lexicon, candidate)
+            val frequencyPrior = priorOf(candidate, word)
             val lengthPenalty = lengthPenalty(
                 userLength, polylineLength(idealKeys, keyCount), word, lexicon.russian
             )
-            cheapScores[position] = cheapShape +
+            cheapScores[position] = abbreviationPenalty(word, lexicon.russian) + cheapShape +
+                PATH_WEIGHT * cheapPath +
                 LOCATION_WEIGHT * location -
                 FREQUENCY_WEIGHT * frequencyPrior +
                 COVERAGE_WEIGHT * coverage +
@@ -254,17 +293,23 @@ class SwipeEngine {
         order.sortBy { cheapScores[it] }
 
         // Pass 2: DTW with anchor/dwell/curvature weights for the best cheap candidates.
-        val topIndices = IntArray(limit) { -1 }
-        val topScores = FloatArray(limit) { Float.MAX_VALUE }
+        // Best candidates, one per spelling: «отчет» and «отчёт» are the same swipe and must not
+        // take two of the three slots.
+        val top = ArrayList<Pair<Int, Float>>(limit + 1)
+        val topKeys = ArrayList<String>(limit + 1)
         val rescoreCount = min(order.size, DTW_CANDIDATE_LIMIT)
         for (rank in 0 until rescoreCount) {
             val candidate = candidates[order[rank]]
-            val word = lexicon.words[candidate]
+            val word = wordOf(candidate)
             val keyCount = buildIdeal(word, layout, idealKeys)
             if (keyCount < 2) continue
             if (!resample(idealKeys, keyCount, idealRaw, POINT_COUNT)) continue
             if (normalize(idealRaw, POINT_COUNT, idealNorm) == null) continue
             fillTangents(idealRaw, POINT_COUNT, idealTangents)
+            fillKeyUnits(idealRaw, layout, idealKeyUnits)
+            val pathDistance = dtwDistance(
+                userKeys, idealKeyUnits, userWeights, userTangents, idealWeights, idealTangents
+            )
 
             val shape = dtwDistance(
                 userNorm, idealNorm, userWeights, userTangents, idealWeights, idealTangents
@@ -275,39 +320,46 @@ class SwipeEngine {
                 idealKeys[(keyCount - 1) * 2], idealKeys[(keyCount - 1) * 2 + 1],
                 layout
             )
-            val frequencyPrior = frequencyPrior(lexicon, candidate)
+            val frequencyPrior = priorOf(candidate, word)
             val lengthPenalty = lengthPenalty(
                 userLength, polylineLength(idealKeys, keyCount), word, lexicon.russian
             )
             val coverage = coveragePenalty(word, letterEvidence, lexicon.russian)
-            val score = shape +
+            val score = abbreviationPenalty(word, lexicon.russian) + shape +
+                PATH_WEIGHT * pathDistance +
                 LOCATION_WEIGHT * location -
                 FREQUENCY_WEIGHT * frequencyPrior +
                 COVERAGE_WEIGHT * coverage +
                 lengthPenalty
 
-            var slot = -1
-            for (index in 0 until limit) {
-                if (topIndices[index] == -1 || score < topScores[index]) {
+            val key = foldKey(word, lexicon.russian)
+            val same = topKeys.indexOf(key)
+            if (same >= 0) {
+                if (top[same].second <= score) continue
+                top.removeAt(same)
+                topKeys.removeAt(same)
+            }
+            var slot = top.size
+            for (index in top.indices) {
+                if (score < top[index].second) {
                     slot = index
                     break
                 }
             }
-            if (slot >= 0) {
-                for (index in limit - 1 downTo slot + 1) {
-                    topIndices[index] = topIndices[index - 1]
-                    topScores[index] = topScores[index - 1]
+            if (slot < limit) {
+                top.add(slot, candidate to score)
+                topKeys.add(slot, key)
+                if (top.size > limit) {
+                    top.removeAt(limit)
+                    topKeys.removeAt(limit)
                 }
-                topIndices[slot] = candidate
-                topScores[slot] = score
             }
         }
 
-        val result = ArrayList<Result>(limit)
-        for (index in 0 until limit) {
-            val candidate = topIndices[index]
-            if (candidate < 0) continue
-            result.add(Result(lexicon.words[candidate], lexicon.frequencies[candidate], topScores[index]))
+        val result = ArrayList<Result>(top.size)
+        for ((candidate, score) in top) {
+            val frequency = if (candidate >= 0) lexicon.frequencies[candidate] else 0
+            result.add(Result(wordOf(candidate), frequency, score))
         }
         return result
     }
@@ -411,6 +463,50 @@ class SwipeEngine {
             -0.5f * (endDistance / ANCHOR_SIGMA) * (endDistance / ANCHOR_SIGMA)
         ).toFloat()
         return 1f - (startProbability + endProbability) * 0.5f
+    }
+
+    private fun foldKey(word: String, russian: Boolean): String {
+        val lower = word.lowercase()
+        return if (russian) lower.replace('ё', 'е') else lower
+    }
+
+    /**
+     * Abbreviations without a vowel («зп», «мчс», «вднх») are frequent in corpora but almost never
+     * swiped; without a penalty they steal short, sloppy gestures from real words.
+     */
+    private fun abbreviationPenalty(word: String, russian: Boolean): Float {
+        val vowels = if (russian) RU_VOWELS else EN_VOWELS
+        for (char in word) if (vowels.indexOf(char.lowercaseChar()) >= 0) return 0f
+        return ABBREVIATION_PENALTY
+    }
+
+    private fun matchesAnchors(
+        word: String,
+        first: List<Char>,
+        last: List<Char>,
+        russian: Boolean
+    ): Boolean {
+        if (word.length < 2 || word.length > SwipeLexicon.MAX_WORD_LENGTH) return false
+        val a = normalizeLetter(word.first().lowercaseChar(), russian)
+        val b = normalizeLetter(word.last().lowercaseChar(), russian)
+        return first.any { normalizeLetter(it, russian) == a } &&
+            last.any { normalizeLetter(it, russian) == b }
+    }
+
+    private fun toKeyUnits(points: FloatArray, layout: SwipeLayout): FloatArray {
+        val out = FloatArray(points.size)
+        fillKeyUnits(points, layout, out)
+        return out
+    }
+
+    /** Absolute coordinates in key widths/heights: the location channel of SHARK2. */
+    private fun fillKeyUnits(points: FloatArray, layout: SwipeLayout, out: FloatArray) {
+        val width = layout.keyWidth.coerceAtLeast(1f)
+        val height = layout.keyHeight.coerceAtLeast(1f)
+        for (index in 0 until points.size / 2) {
+            out[index * 2] = points[index * 2] / width
+            out[index * 2 + 1] = points[index * 2 + 1] / height
+        }
     }
 
     private fun frequencyPrior(lexicon: SwipeLexicon, candidate: Int): Float =
@@ -700,7 +796,19 @@ class SwipeEngine {
     private companion object {
         const val POINT_COUNT = 32
         const val LOCATION_WEIGHT = 0.42f
-        const val FREQUENCY_WEIGHT = 0.20f
+        const val FREQUENCY_WEIGHT = 0.6f
+
+        /** Absolute path position in key units, compared point by point (SHARK2 location channel). */
+        const val PATH_WEIGHT = 0.6f
+
+        /** Previous-word and personal context, on the same scale as the frequency prior. */
+        const val CONTEXT_WEIGHT = 0.4f
+
+        /** Prior of a personal word that the shipped dictionary does not contain. */
+        const val USER_WORD_PRIOR = 0.55f
+        const val ABBREVIATION_PENALTY = 0.1f
+        private const val RU_VOWELS = "аеёиоуыэюя"
+        private const val EN_VOWELS = "aeiouy"
 
         /** First/last samples get a strictly larger vote than the middle of the stroke. */
         const val ANCHOR_WEIGHT = 2.4f

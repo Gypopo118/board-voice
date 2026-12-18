@@ -178,6 +178,40 @@ class PredictionEngine(
         scheduleUserSave()
     }
 
+    /**
+     * Language context for gesture typing: how strongly each likely word follows [previousWord]
+     * (shipped pairs and the user's own pairs), how often the user picked a word, and the user's
+     * own words that the shipped dictionary does not know. Bonuses are on a 0..~1.5 scale.
+     */
+    fun swipeContext(previousWord: String?, russianLayout: Boolean): SwipeEngine.Context? {
+        if (!ready) return null
+        val bonus = HashMap<String, Float>(256)
+        val previousKey = previousWord?.let { normalize(it, russianLayout) }?.takeIf { it.isNotEmpty() }
+        if (previousKey != null) {
+            val shipped = if (russianLayout) russianBigrams?.next(previousKey) else null
+            if (shipped != null && shipped.isNotEmpty()) {
+                val max = ln(1f + shipped[0].count.toFloat())
+                for (item in shipped) bonus[item.word] = ln(1f + item.count) / max
+            }
+            userBigramsFor(previousKey)?.forEach { (word, count) ->
+                bonus[word] = (bonus[word] ?: 0f) + min(MAX_USER_BIGRAM_BOOST, USER_BIGRAM_WEIGHT * ln(1f + count)) * 0.5f
+            }
+        }
+        val extra = ArrayList<String>()
+        synchronized(userLock) {
+            for (entry in userEntries.values) {
+                if (!sameScript(entry.word, russianLayout)) continue
+                val personal = min(MAX_PERSONAL_BOOST, 0.12f * ln(1f + entry.selected) + 0.02f * ln(1f + entry.typed))
+                if (personal > 0f) bonus[entry.key] = (bonus[entry.key] ?: 0f) + personal
+                if (!containsInDictionary(entry.word, russianLayout) && entry.typed + entry.selected >= 2) {
+                    extra.add(entry.word)
+                }
+            }
+        }
+        if (bonus.isEmpty() && extra.isEmpty()) return null
+        return SwipeEngine.Context(bonus, extra)
+    }
+
     /** True when the shipped dictionary already contains [word] in the active layout. */
     private fun containsInDictionary(word: String, russianLayout: Boolean): Boolean {
         if (!ready) return false

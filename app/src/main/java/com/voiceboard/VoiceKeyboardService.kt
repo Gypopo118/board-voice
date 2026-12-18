@@ -571,9 +571,13 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         }
         val startSession = inputSession
         val startPackage = currentInputEditorInfo?.packageName
+        // The starter letter is already in the field: the word before it is the context.
+        val previous = readContext(WORD_CONTEXT_LOOKBACK)?.let { wordBefore(it, trailingWord(it)) }
         scope.launch {
             val results = withContext(Dispatchers.Default) {
-                swipeEngine.decode(gesture, layout, lexicon, 3)
+                swipeEngine.decode(
+                    gesture, layout, lexicon, 3, prediction.swipeContext(previous, language)
+                )
             }
             // Deliberately no inputSession check here: a Compose field may restart its input
             // session while it animates the text. insertSwipeResult asks the fresh
@@ -849,6 +853,9 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
 
     private fun typeLetter(key: KeyboardCanvasView.Key) {
         pendingRevert = null
+        // Swiped words are usually chained with automatic spaces and never see a space key; learn
+        // the finished one (and its pair with the word before) when the next word starts.
+        if (swipeWord != null && currentSwipeContext() != null) learnCurrentWord()
         val start = beginHistoryEdit()
         spacingBeforeLetter = spacing.state
         val abbreviationContinuation = key.label.length == 1 &&

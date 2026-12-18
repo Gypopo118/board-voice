@@ -249,6 +249,20 @@ class PredictionEngineTest {
     }
 
     @Test
+    fun swipeContextCarriesPairsAndPersonalWords() {
+        val engine = engine()
+        val night = engine.swipeContext("спокойной", true)!!
+        assertTrue(night.bonusFor("ночи", true) > night.bonusFor("жизни", true))
+        assertEquals(0f, night.bonusFor("кирпич", true))
+
+        repeat(2) { engine.learnWord("квазиморф", true) }
+        repeat(3) { engine.learnBigram("большой", "квазиморф", true) }
+        val own = engine.swipeContext("большой", true)!!
+        assertTrue(own.extraWords.contains("квазиморф"))
+        assertTrue(own.bonusFor("квазиморф", true) > 0f)
+    }
+
+    @Test
     fun predictsTheNextWordAfterASpace() {
         val engine = engine()
         val night = runBlocking { engine.predictNext("спокойной", true) }
