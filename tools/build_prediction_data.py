@@ -8,7 +8,9 @@ Sources
 * The FrequencyWords-derived ``ru_dict.tsv`` that is already in the repository, used only as a
   source of "ё" spellings: corpora that normalise ``ё`` to ``е`` would otherwise hide words such
   as ``ёлка``.
-* Tatoeba Russian sentences (https://tatoeba.org, CC-BY 2.0 FR) for bigram counts.
+* Optionally, Tatoeba Russian sentences (https://tatoeba.org, CC-BY 2.0 FR) for a small legacy
+  bigram table. The shipped ``ru_bigrams.tsv`` is built from Google Books Ngram and OpenSubtitles
+  by ``tools/build_bigram_table.py``; pass ``--sentences`` only to overwrite it with the old table.
 
 Two curated layers are applied on top of the corpus:
 * common hyphenated words (``что-то``, ``как-нибудь``, ``из-за``, ``во-первых``) and the removal of
@@ -20,10 +22,11 @@ Two curated layers are applied on top of the corpus:
 Run with a virtualenv that has ``wordfreq`` installed::
 
     python -m pip install wordfreq
-    python tools/build_prediction_data.py --sentences rus_sentences.tsv.bz2
+    python tools/build_prediction_data.py
+    # then rebuild ru_bigrams.tsv against the new ru_dict.tsv with tools/build_bigram_table.py
 
 ``--curated-only`` re-applies just the curated layers to the assets already in the repository:
-it needs neither wordfreq nor the sentence export.
+it needs neither wordfreq nor any corpus download.
 
 The generated files are committed; the Android build never needs Python or the network.
 """
@@ -514,7 +517,7 @@ def write_bigrams(path: Path, pairs: list[tuple[str, str, int]]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sentences", type=Path,
-                        help="Tatoeba rus_sentences.tsv.bz2 (required for a full rebuild)")
+                        help="Tatoeba rus_sentences.tsv.bz2: overwrite ru_bigrams.tsv with the small legacy table")
     parser.add_argument("--output", type=Path, default=Path("app/src/main/assets"))
     parser.add_argument("--ru-limit", type=int, default=150_000)
     parser.add_argument("--en-limit", type=int, default=60_000)
@@ -538,8 +541,6 @@ def main() -> None:
         print(f"ru={len(russian)} hyphenated={len(HYPHENATED_FREQUENCIES)} proper={len(proper)}")
         return
 
-    if args.sentences is None:
-        parser.error("--sentences is required unless --curated-only is used")
     russian_zipf, yo = build_russian(args.ru_limit, args.yo_source)
     english = build_english(args.en_limit)
     russian = apply_curated_russian(
@@ -549,15 +550,17 @@ def main() -> None:
     write_dictionary(args.output / "en_dict.tsv", english)
     proper = build_proper_nouns(set(russian))
     write_proper_nouns(args.output / "ru_proper.tsv", proper)
-    pairs = build_bigrams(
-        args.sentences,
-        russian,
-        args.bigram_limit,
-        args.bigram_min_count,
-        FUNCTION_WORDS,
-        FUNCTION_WORD_DEPTH,
-    )
-    write_bigrams(args.output / "ru_bigrams.tsv", pairs)
+    pairs: list[tuple[str, str, int]] = []
+    if args.sentences is not None:
+        pairs = build_bigrams(
+            args.sentences,
+            russian,
+            args.bigram_limit,
+            args.bigram_min_count,
+            FUNCTION_WORDS,
+            FUNCTION_WORD_DEPTH,
+        )
+        write_bigrams(args.output / "ru_bigrams.tsv", pairs)
     print(
         f"ru={len(russian)} (yo={sum(1 for w in russian if 'ё' in w)}, twins={len(yo)}, "
         f"proper={len(proper)}) en={len(english)} bigrams={len(pairs)}"

@@ -763,14 +763,19 @@ class PredictionEngine(
 
     private fun loadBigrams(asset: String): BigramTable? = try {
         context.assets.open(asset).bufferedReader(Charsets.UTF_8).useLines { lines ->
-            val grouped = HashMap<String, ArrayList<BigramTable.Next>>(4096)
+            val grouped = HashMap<String, ArrayList<BigramTable.Next>>(32_768)
+            // The table repeats the same few thousand words hundreds of thousands of times; one
+            // shared String per word keeps the loaded table to a few megabytes.
+            val pool = HashMap<String, String>(65_536)
             lines.forEach { line ->
-                val parts = line.split('\t')
-                if (parts.size < 3) return@forEach
-                val count = parts[2].toIntOrNull() ?: return@forEach
+                val first = line.indexOf('\t')
+                val second = if (first > 0) line.indexOf('\t', first + 1) else -1
+                if (first <= 0 || second <= first + 1) return@forEach
+                val count = line.substring(second + 1).trim().toIntOrNull() ?: return@forEach
                 if (count <= 0) return@forEach
-                grouped.getOrPut(parts[0]) { ArrayList(64) }
-                    .add(BigramTable.Next(parts[1], count))
+                val previous = line.substring(0, first).let { pool.getOrPut(it) { it } }
+                val next = line.substring(first + 1, second).let { pool.getOrPut(it) { it } }
+                grouped.getOrPut(previous) { ArrayList(16) }.add(BigramTable.Next(next, count))
             }
             val table = HashMap<String, Array<BigramTable.Next>>(grouped.size * 2)
             for ((previous, next) in grouped) {
@@ -1308,8 +1313,8 @@ class PredictionEngine(
         const val KNOWN_TYPED_PENALTY = 0.4f
         const val FUZZY_EXTENSION_PENALTY = 0.35f
         const val MAX_USER_BIGRAMS = 5000
-        const val USER_BIGRAM_WEIGHT = 0.6f
-        const val MAX_USER_BIGRAM_BOOST = 1.6f
+        const val USER_BIGRAM_WEIGHT = 1.0f
+        const val MAX_USER_BIGRAM_BOOST = 2.2f
         const val MIN_PREDICTION_EVIDENCE = 8
         const val MIN_USER_BIGRAM_FOR_PREDICTION = 2
         const val USER_PREDICTION_BONUS = 0.7f

@@ -181,9 +181,13 @@
   Частотный список остаётся в нижнем регистре, а клавиатура поднимает первую букву только у
   настоящих имён (`оренбург → Оренбург`, `в москве → в Москве`), не трогая прилагательные
   (`оренбургской`).
-- `app/src/main/assets/ru_bigrams.tsv` — 30 000 пар соседних слов из русских предложений
-  [Tatoeba](https://tatoeba.org) (CC-BY 2.0 FR). Для предлогов и местоимений таблица хранит
-  глубже, поэтому после `в` поднимается `Москве`, а после `из` — `Москвы`.
+- `app/src/main/assets/ru_bigrams.tsv` — 250 000 пар соседних слов (≈8.7 МБ, 8 500 предыдущих
+  слов), смешанных из двух больших корпусов: [Google Books Ngram](https://storage.googleapis.com/books/ngrams/books/datasetsv3.html)
+  (v3, 2020, русские 2-граммы с 1960 года, CC BY 3.0) и
+  [OpenSubtitles 2018](https://opus.nlpl.eu/OpenSubtitles/corpus/version/OpenSubtitles) (OPUS,
+  45 млн реплик). Книги дают правильное управление падежами («в Москве», «на работе»), субтитры —
+  разговорные фразы («спокойной ночи», «я тебе позвоню») и весят больше (0.6 против 0.4).
+  Частые слова (предлоги, местоимения) хранят до 240 продолжений, редкие — до 12.
 - Словари загружаются в фоне при создании сервиса и строятся в компактное префиксное дерево
   на массивах (≈420k узлов на оба языка). В каждом узле хранятся три самых частотных слова
   поддерева, поэтому точное продолжение — это один проход по префиксу.
@@ -207,8 +211,9 @@
 - Слова, которые обычно идут после предыдущего (из таблицы биграмм и личных пар), добавляются в
   кандидаты, даже если не входят в частотную верхушку префикса.
 - Прогноз следующего слова: после слова и пробела панель сразу предлагает вероятное продолжение
-  («спокойной ␣» → «ночи»). Артефакты корпуса Tatoeba («Том», «Мэри», «Бостон») в прогноз не
-  попадают.
+  («спокойной ␣» → «ночи», «спасибо ␣» → «за», «я ␣» → «не», «знаю»). В прогноз идут только
+  пары с достаточной статистикой, а стоп-лист не пускает туда остатки старого корпуса
+  («Том», «Мэри», «Бостон»).
 - Личные пары слов: каждая законченная пара «предыдущее → слово» запоминается в
   `filesDir/user_words_pairs.tsv` (до 5000 пар). После двух-трёх повторов фраза, которую вы
   пишете часто («тебе позвоню»), поднимается и в подсказках при наборе, и в прогнозе.
@@ -221,21 +226,37 @@
   конец слова, поэтому отмена `↶` возвращает исходное слово целиком. Подсказки в этом случае
   строятся по всему слову. Следующий ввод автоматически отделяется пробелом.
 
-Пересобрать словари и биграммы можно скриптом:
+Пересобрать частотные словари можно скриптом:
 
 ```bash
 python -m pip install wordfreq
-python tools/build_prediction_data.py --sentences rus_sentences.tsv.bz2
+python tools/build_prediction_data.py
 
 # Пересобрать только ручные слои (дефисы и имена собственные) без wordfreq:
 python tools/build_prediction_data.py --curated-only
 ```
 
-`rus_sentences.tsv.bz2` — экспорт русских предложений Tatoeba
-(`https://downloads.tatoeba.org/exports/per_language/rus/rus_sentences.tsv.bz2`). Скрипт
-детерминированно пишет `ru_dict.tsv`, `en_dict.tsv`, `ru_proper.tsv` и `ru_bigrams.tsv`;
-Android-сборка не требует Python и сети. Старый `tools/prepare_dictionaries.py` оставлен для
-произвольных FrequencyWords-корпусов.
+Скрипт детерминированно пишет `ru_dict.tsv`, `en_dict.tsv` и `ru_proper.tsv`. Старую маленькую
+таблицу пар из Tatoeba можно вернуть флагом `--sentences rus_sentences.tsv.bz2`.
+
+Таблица пар слов собирается отдельно (около 45 ГБ загрузок, полчаса–час на 4 ядрах):
+
+```bash
+cd tools/bigrams && go build -o books_pairs books_pairs.go && go build -o subtitle_pairs subtitle_pairs.go
+mkdir -p books
+for i in $(seq -w 0 68); do
+  curl -s https://storage.googleapis.com/books/ngrams/books/20200217/rus/2-000$i-of-00069.gz \
+    | ./books_pairs ../../app/src/main/assets/ru_dict.tsv 1960 > books/000$i.tsv
+done
+curl -s https://object.pouta.csc.fi/OPUS-OpenSubtitles/v2018/mono/ru.txt.gz \
+  | ./subtitle_pairs ../../app/src/main/assets/ru_dict.tsv > subs.tsv
+cd ../..
+python tools/build_bigram_table.py --books 'tools/bigrams/books/*.tsv' \
+  --subs tools/bigrams/subs.tsv --max-pairs 250000
+```
+
+Android-сборка не требует Python, Go и сети: готовые файлы лежат в `assets`. Старый
+`tools/prepare_dictionaries.py` оставлен для произвольных FrequencyWords-корпусов.
 
 ## Точность набора тапом
 
