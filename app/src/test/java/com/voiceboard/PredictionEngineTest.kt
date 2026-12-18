@@ -37,6 +37,9 @@ class PredictionEngineTest {
         )
         file.delete()
         files.add(file)
+        val pairs = File(file.parentFile, file.nameWithoutExtension + "_pairs.tsv")
+        pairs.delete()
+        files.add(pairs)
         val engine = PredictionEngine(RuntimeEnvironment.getApplication(), scope, file)
         engine.load()
         val deadline = System.currentTimeMillis() + 30_000
@@ -189,13 +192,126 @@ class PredictionEngineTest {
         val second = PredictionEngine(
             RuntimeEnvironment.getApplication(),
             scope,
-            files.last()
+            files[files.size - 2]
         )
         second.load()
         val deadline = System.currentTimeMillis() + 30_000
         while (!second.isReady && System.currentTimeMillis() < deadline) Thread.sleep(10)
         assertTrue(second.userWordCount() >= 1)
         assertTrue(suggest(second, "квази").contains("квазиморф"))
+    }
+
+    @Test
+    fun correctsTyposThatAreValidPrefixesOrCorpusMisspellings() {
+        val engine = engine()
+        // The corpus contains these misspellings, so the typed letters are a known word or prefix.
+        assertEquals("пожалуйста", suggest(engine, "пожалуста").firstOrNull())
+        assertEquals("сделать", suggest(engine, "зделать").firstOrNull())
+        assertEquals("здравствуйте", suggest(engine, "здраствуйте").firstOrNull())
+        assertEquals("конечно", suggest(engine, "канешно").firstOrNull())
+        assertEquals("вообще", suggest(engine, "вообщем").firstOrNull())
+    }
+
+    @Test
+    fun soundAlikeLettersAreCheapCorrections() {
+        val engine = engine()
+        assertEquals("корова", suggest(engine, "карова").firstOrNull())
+        assertTrue(suggest(engine, "малако").contains("молоко"))
+        assertTrue(suggest(engine, "извени").contains("извини"))
+        assertTrue(suggest(engine, "скажы").contains("скажи"))
+    }
+
+    @Test
+    fun contextReachesBeyondTheThreeMostFrequentCompletions() {
+        val engine = engine()
+        val car = suggest(engine, "маш", previous = "на")
+        println("на маш -> $car")
+        assertEquals("машине", car.firstOrNull())
+        val work = suggest(engine, "рабо", previous = "на")
+        println("на рабо -> $work")
+        assertTrue(work.contains("работе"))
+    }
+
+    @Test
+    fun learnsTheUsersOwnWordPairs() {
+        val engine = engine()
+        val before = suggest(engine, "позв", previous = "тебе")
+        println("тебе позв before -> $before")
+        assertFalse(before.firstOrNull() == "позвоню")
+        repeat(3) { engine.learnBigram("тебе", "позвоню", true) }
+        val after = suggest(engine, "позв", previous = "тебе")
+        println("тебе позв after -> $after")
+        assertEquals("позвоню", after.firstOrNull())
+
+        val next = runBlocking { engine.predictNext("тебе", true) }
+        println("тебе _ -> $next")
+        assertEquals("позвоню", next.firstOrNull())
+    }
+
+    @Test
+    fun predictsTheNextWordAfterASpace() {
+        val engine = engine()
+        val night = runBlocking { engine.predictNext("спокойной", true) }
+        println("спокойной _ -> $night")
+        assertEquals("ночи", night.firstOrNull())
+        val inside = runBlocking { engine.predictNext("в", true) }
+        println("в _ -> $inside")
+        assertFalse("corpus artefact offered: $inside", inside.any { it.startsWith("Бостон") || it == "бостоне" })
+        assertTrue(runBlocking { engine.predictNext("", true) }.isEmpty())
+    }
+
+    @Test
+    fun personalWordPairsSurviveReload() {
+        val first = engine()
+        repeat(3) { first.learnBigram("доброй", "ночки", true) }
+        first.flushUserWords()
+
+        val second = PredictionEngine(
+            RuntimeEnvironment.getApplication(),
+            scope,
+            files[files.size - 2]
+        )
+        second.load()
+        val deadline = System.currentTimeMillis() + 30_000
+        while (!second.isReady && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertEquals("ночки", runBlocking { second.predictNext("доброй", true) }.firstOrNull())
+    }
+
+    @Test
+    fun borderTapsLetTheOtherKeyWin() {
+        val engine = engine()
+        val rows = listOf("йцукенгшщзх", "фывапролджэ", "ячсмитьбю")
+        val centers = LinkedHashMap<Char, android.graphics.PointF>()
+        for ((row, letters) in rows.withIndex()) {
+            val shift = if (row == 2) 100f else 0f
+            for ((column, letter) in letters.withIndex()) {
+                centers[letter] = android.graphics.PointF(50f + shift + column * 100f, 60f + row * 120f)
+            }
+        }
+        val layout = SwipeLayout(centers, 100f, 110f, true)
+        val touch = TouchModel()
+        fun taps(word: String, borderAt: Int, toward: Char): TouchModel.TapContext {
+            val points = FloatArray(word.length * 2)
+            for ((index, letter) in word.withIndex()) {
+                val c = centers.getValue(letter)
+                if (index == borderAt) {
+                    val other = centers.getValue(toward)
+                    points[index * 2] = (c.x + other.x) / 2f
+                    points[index * 2 + 1] = (c.y + other.y) / 2f
+                } else {
+                    points[index * 2] = c.x
+                    points[index * 2 + 1] = c.y
+                }
+            }
+            return TouchModel.TapContext(layout, points)
+        }
+        // «пр» + a tap on the border of «и» and «т»: «т» was registered, «при» is meant.
+        val border = runBlocking { engine.suggestions("прт", true, null, taps("прт", 2, 'и'), touch) }
+        println("прт (border т|и) -> $border")
+        assertTrue("при* missing: $border", border.firstOrNull()?.startsWith("при") == true)
+        // The same letters tapped in key centres stay a plain lookup.
+        val centre = runBlocking { engine.suggestions("прт", true, null, taps("прт", -1, 'и'), touch) }
+        println("прт (centre) -> $centre")
     }
 
     @Test

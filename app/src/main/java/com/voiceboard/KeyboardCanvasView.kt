@@ -104,6 +104,24 @@ class KeyboardCanvasView(context: Context) : View(context) {
     var swipeLayout: SwipeLayout? = null
         private set
 
+    /**
+     * Tap model shared with the service: personal finger offset and the near-border decision. Null
+     * keeps the plain rectangle hit test (used by layout tests).
+     */
+    var touchModel: TouchModel? = null
+
+    /**
+     * Probability of every letter as the next one of the word being typed, set by the service. Null
+     * disables the language-aware key resizing (password/URL fields, unknown words).
+     */
+    var letterPrior: Map<Char, Float>? = null
+
+    /** Raw position of the last letter key press and the layout it was resolved on. */
+    var lastLetterTap: TouchModel.Tap? = null
+        private set
+    var lastLetterLayout: SwipeLayout? = null
+        private set
+
     /** Copy of the current cancel-recording hit target; exposed for tests and accessibility tools. */
     fun voiceCancelHitBounds(): RectF = RectF(voiceCancelHitRect)
 
@@ -1635,7 +1653,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
             return
         }
 
-        val hit = hitAt(x, y) ?: return
+        val hit = resolveLetterHit(hitAt(x, y) ?: return, x, y)
+        if (hit.key.action == Action.LETTER && hit.key.label.length == 1) {
+            lastLetterTap = TouchModel.Tap(hit.key.label[0].lowercaseChar(), x, y)
+            lastLetterLayout = swipeLayout
+        }
         pointerHits[id] = hit
         pressedHits.add(hit)
         pressFadeStarts.remove(hit)
@@ -1822,6 +1844,31 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     /** Key under a touch-down point, using the same near-miss mapping as tap handling. */
     private fun hitKeyAt(x: Float, y: Float): Key? = hitAt(x, y)?.key
+
+    /**
+     * Letter taps go through the touch model: the learned finger offset is removed and, near a key
+     * border, the letter that better continues the current word wins. Taps in a key centre and all
+     * non-letter keys keep the plain geometric result.
+     */
+    private fun resolveLetterHit(hit: Hit, x: Float, y: Float): Hit {
+        val model = touchModel ?: return hit
+        val layout = swipeLayout ?: return hit
+        if (symbols || hit.key.action != Action.LETTER || hit.key.label.length != 1) return hit
+        val geometric = hit.key.label[0].lowercaseChar()
+        if (!layout.letters.containsKey(geometric)) return hit
+        val letter = model.resolve(layout, x, y, geometric, letterPrior)
+        if (letter == geometric) return hit
+        for (index in 0 until keyHits.size) {
+            val candidate = keyHits[index]
+            val label = candidate.key.label
+            if (candidate.key.action == Action.LETTER && label.length == 1 &&
+                label[0].lowercaseChar() == letter
+            ) {
+                return candidate
+            }
+        }
+        return hit
+    }
 
     private fun hitAt(x: Float, y: Float): Hit? {
         for (index in 0 until toolbarHits.size) {

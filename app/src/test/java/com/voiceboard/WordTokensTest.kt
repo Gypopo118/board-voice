@@ -36,4 +36,14 @@ class WordTokensTest {
         assertEquals("мир", WordTokens.trailing("привет, мир"))
         assertEquals("привет", WordTokens.before("привет, мир", "мир"))
     }
+
+    @Test
+    fun readsTheRestOfTheWordAfterTheCaret() {
+        assertEquals("ква", WordTokens.leading("ква и дальше"))
+        assertEquals("то", WordTokens.leading("то, что"))
+        assertEquals("о-то", WordTokens.leading("о-то здесь"))
+        assertEquals("", WordTokens.leading(" слово"))
+        assertEquals("", WordTokens.leading(""))
+        assertEquals("слово", WordTokens.leading("слово- дальше"))
+    }
 }

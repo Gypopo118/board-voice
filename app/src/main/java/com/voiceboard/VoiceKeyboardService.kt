@@ -126,6 +126,16 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
 
     private var currentWord = ""
     private var wordRaw = ""
+
+    /**
+     * Letters of the current word that sit after the caret. They are non-empty when the user put
+     * the caret inside a word (tap or space drag) to fix it: the T9 query and a picked suggestion
+     * must cover the whole word, not only the part before the caret.
+     */
+    private var wordTail = ""
+
+    /** Finished word right before the caret and a space: the context for next-word prediction. */
+    private var nextWordContext: String? = null
     private var currentPreviousWord: String? = null
     private var russianLayout = true
     private var caps = false
@@ -142,12 +152,23 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     private var pendingLetterEntry: EditHistory.Entry? = null
     private var magicJob: Job? = null
 
+    /** Where each letter of the current word was tapped; feeds the spatial T9 model. */
+    private lateinit var touchModel: TouchModel
+    private val tapTrace = ArrayList<TouchModel.Tap>(24)
+    private var tapLayout: SwipeLayout? = null
+
     // ------------------------------------------------------------------ lifecycle
 
     override fun onCreate() {
         super.onCreate()
+        touchModel = TouchModel(File(filesDir, TOUCH_OFFSETS))
         prediction = PredictionEngine(this, scope).also { engine ->
-            engine.load { if (::keyboard.isInitialized) updateSuggestions() }
+            engine.load {
+                if (::keyboard.isInitialized) {
+                    updateSuggestions()
+                    refreshLetterPrior()
+                }
+            }
         }
         spacing = AutoSpacingManager(object : AutoSpacingManager.Editor {
             override fun textBeforeCursor(maxChars: Int): String? = try {
@@ -193,6 +214,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     override fun onCreateInputView(): View {
         keyboard = KeyboardCanvasView(this).apply {
             listener = this@VoiceKeyboardService
+            touchModel = this@VoiceKeyboardService.touchModel
             setLanguage(russianLayout)
             setShift(oneShotShift, caps)
             swipeEnabled = gestureTypingAllowed(currentInputEditorInfo)
@@ -257,6 +279,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         handler.removeCallbacksAndMessages(null)
         releaseWakefulness()
         if (::prediction.isInitialized) prediction.flushUserWords()
+        if (::touchModel.isInitialized) touchModel.save()
         scope.cancel()
         super.onDestroy()
     }
@@ -397,15 +420,19 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
 
     override fun onSuggestion(word: String) {
         val swipe = currentSwipeContext()
-        val typed = if (swipe != null) swipe.raw else readTrailingWord()
-        val chosen = caseSuggestion(word, typed)
+        val head = if (swipe != null) swipe.raw else readTrailingWord()
+        val chosen = caseSuggestion(word, head)
         val stateBefore = spacing.state
+        // The whole word is replaced, not only the letters before the caret: with the caret in
+        // the middle of «Маскква» picking «Москва» must not leave the old tail behind.
+        var typed = head
 
         // Delete the draft and commit the chosen word as one batch on one connection snapshot.
         // Compose fields may restart the input session while the text animates; a separate
         // deleteSurroundingText() + commitText() was the pair that could straddle that restart.
         val insertion = compoundEdit { connection ->
             if (!connection.getSelectedText(0).isNullOrEmpty()) return@compoundEdit null
+            if (swipe == null && head.isNotEmpty()) typed = head + moveCaretToWordEnd(connection, head)
             val draft = textBefore(connection, typed.length)
             val draftPresent = typed.isEmpty() || draft.equals(typed, ignoreCase = true)
             val start = beginHistoryEdit()
@@ -423,6 +450,13 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
             }
         } ?: return
 
+        // A picked correction of the same length tells which keys the taps really meant.
+        if (swipe == null && chosen.length == tapTrace.size &&
+            traceLetters() == head.lowercase(Locale.ROOT)
+        ) {
+            learnTouchOffsets(chosen)
+        }
+        clearTapTrace()
         verifyReplacement(
             expected = (if (insertion.leadingSpace) " " else "") + chosen,
             word = chosen,
@@ -434,6 +468,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
 
         if (swipe != null) {
             wordRaw = chosen
+            wordTail = ""
             currentWord = chosen.lowercase(Locale.ROOT)
             swipeWord = chosen.lowercase(Locale.ROOT)
             swipeLeadingSpace = swipe.leadingSpace || insertion.leadingSpace
@@ -445,9 +480,53 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
             suggestionJob?.cancel()
             clearSwipeState()
             wordRaw = chosen
+            wordTail = ""
             currentWord = chosen.lowercase(Locale.ROOT)
             if (::keyboard.isInitialized) keyboard.suggestions = emptyList()
         }
+    }
+
+    /**
+     * When the caret sits inside a word, moves it to the end of that word so the whole word can be
+     * replaced with a plain delete-before-caret (which also keeps undo exact).
+     *
+     * @return the letters the caret moved over, or "" when the caret already ends the word.
+     */
+    private fun moveCaretToWordEnd(connection: InputConnection, head: String): String {
+        val tail = try {
+            WordTokens.leading(connection.getTextAfterCursor(WORD_LOOKBACK, 0)?.toString().orEmpty())
+        } catch (_: Exception) {
+            ""
+        }
+        if (tail.isEmpty()) return ""
+        val caret = selectionStart
+        val moved = caret >= 0 && selectionEnd == caret && try {
+            connection.setSelection(caret + tail.length, caret + tail.length)
+        } catch (_: Exception) {
+            false
+        }
+        if (moved && textBefore(connection, head.length + tail.length)
+                .equals(head + tail, ignoreCase = true)
+        ) {
+            selectionStart = caret + tail.length
+            selectionEnd = selectionStart
+            return tail
+        }
+        if (moved) {
+            // The editor did not apply the move as expected: put the caret back and fall back.
+            try {
+                connection.setSelection(caret, caret)
+            } catch (_: Exception) {
+                // Nothing else to do; the fallback below still removes the tail.
+            }
+        }
+        // The caret offset is unknown: drop the tail after the caret directly.
+        try {
+            connection.deleteSurroundingText(0, tail.length)
+        } catch (_: Exception) {
+            // The replacement before the caret still happens.
+        }
+        return ""
     }
 
     override fun onClipboard(text: String) {
@@ -616,6 +695,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
 
         suggestionJob?.cancel()
         wordRaw = applied.cased
+        wordTail = ""
         currentWord = applied.cased.lowercase(Locale.ROOT)
         swipeWord = applied.topWord.lowercase(Locale.ROOT)
         swipeCandidates = results.map {
@@ -782,6 +862,89 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
             pendingLetterEntry = finishHistoryEdit(start)
         }
         starterLetterInsertedSpace = insertedSpace
+        recordTap(key, start?.context)
+    }
+
+    /**
+     * Appends the position of this letter tap to the trace of the current word. The word before the
+     * tap is read from the text itself, so fast typing whose selection callbacks lag behind still
+     * keeps the trace aligned with the letters.
+     */
+    private fun recordTap(key: KeyboardCanvasView.Key, contextBefore: String?) {
+        if (!::keyboard.isInitialized) return
+        val label = key.label
+        if (label.length != 1 || !label[0].isLetter()) {
+            clearTapTrace()
+            return
+        }
+        val tap = keyboard.lastLetterTap
+        val layout = keyboard.lastLetterLayout
+        val letter = label[0].lowercaseChar()
+        val wordBefore = contextBefore?.let { WordTokens.trailing(it).lowercase(Locale.ROOT) }
+        if (tap == null || layout == null || tap.letter != letter || wordBefore == null ||
+            layout !== tapLayout && tapTrace.isNotEmpty() || traceLetters() != wordBefore
+        ) {
+            clearTapTrace()
+            // A tap that starts a new word still begins a fresh trace.
+            if (tap == null || layout == null || tap.letter != letter || wordBefore != "") {
+                refreshLetterPrior((wordBefore ?: "") + letter)
+                return
+            }
+        }
+        tapLayout = layout
+        tapTrace.add(tap)
+        refreshLetterPrior(traceLetters())
+    }
+
+    private fun traceLetters(): String {
+        val builder = StringBuilder(tapTrace.size)
+        for (tap in tapTrace) builder.append(tap.letter)
+        return builder.toString()
+    }
+
+    private fun clearTapTrace() {
+        tapTrace.clear()
+        tapLayout = null
+    }
+
+    /** Keeps the trace in step with the word after Backspace, cursor moves and replacements. */
+    private fun syncTapTrace() {
+        if (tapTrace.isEmpty()) return
+        val word = if (wordTail.isEmpty()) currentWord else ""
+        val letters = traceLetters()
+        if (letters == word) return
+        if (word.isNotEmpty() && letters.startsWith(word)) {
+            while (tapTrace.size > word.length) tapTrace.removeAt(tapTrace.lastIndex)
+        } else {
+            clearTapTrace()
+        }
+    }
+
+    /** Spatial context for the T9 query, with the learned finger offset already removed. */
+    private fun tapContextFor(query: String): TouchModel.TapContext? {
+        val layout = tapLayout ?: return null
+        if (tapTrace.size != query.length || traceLetters() != query) return null
+        val points = FloatArray(tapTrace.size * 2)
+        for ((index, tap) in tapTrace.withIndex()) {
+            val (x, y) = touchModel.correct(layout, tap.x, tap.y)
+            points[index * 2] = x
+            points[index * 2 + 1] = y
+        }
+        return TouchModel.TapContext(layout, points)
+    }
+
+    /**
+     * Gives the keyboard the next-letter probabilities for [word] so a tap near a key border
+     * goes to the letter that continues the word. Off in fields without smart spacing
+     * (passwords, URLs, e-mail) and for words the dictionary does not know.
+     */
+    private fun refreshLetterPrior(word: String = if (wordTail.isEmpty()) currentWord else "") {
+        if (!::keyboard.isInitialized) return
+        keyboard.letterPrior = if (spacing.enabled && wordTail.isEmpty() && prediction.isReady) {
+            prediction.nextLetterPrior(word, keyboard.russian)
+        } else {
+            null
+        }
     }
 
     private fun performUndo() {
@@ -1009,6 +1172,16 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         if (word.length < 2) return
         for (letter in word) if (!letter.isLetter()) return
         prediction.learnWord(word, russianLayout)
+        currentPreviousWord?.let { prediction.learnBigram(it, word, russianLayout) }
+        learnTouchOffsets(word)
+    }
+
+    /** The taps of a finished word teach the touch model where this user's finger lands. */
+    private fun learnTouchOffsets(intended: String) {
+        val layout = tapLayout ?: return
+        if (tapTrace.size != intended.length) return
+        touchModel.learn(layout, ArrayList(tapTrace), intended.lowercase(Locale.ROOT))
+        scope.launch(Dispatchers.IO) { touchModel.save() }
     }
 
     private fun pressEnter() {
@@ -1252,20 +1425,47 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
 
     private fun refreshWord() {
         val context = readContext(WORD_CONTEXT_LOOKBACK)
-        if (context == null) {
-            updateWordState(readTrailingWord(), null)
-            return
+        val raw = if (context == null) readTrailingWord() else trailingWord(context)
+        // Letters right after the caret only extend a word the caret is already inside.
+        val tail = if (raw.isEmpty()) "" else readWordAfterCaret()
+        val previous = if (context == null) null else wordBefore(context, raw)
+        val predictFrom = if (raw.isEmpty() && context != null &&
+            AFTER_WORD_AND_SPACE.containsMatchIn(context)
+        ) {
+            previous
+        } else {
+            null
         }
-        val raw = trailingWord(context)
-        updateWordState(raw, wordBefore(context, raw))
+        updateWordState(raw, previous, tail, predictFrom)
     }
 
-    private fun updateWordState(raw: String, previous: String?) {
-        if (raw == wordRaw && previous == currentPreviousWord) return
+    private fun updateWordState(
+        raw: String,
+        previous: String?,
+        tail: String = "",
+        predictFrom: String? = null
+    ) {
+        if (raw == wordRaw && previous == currentPreviousWord && tail == wordTail &&
+            predictFrom == nextWordContext
+        ) {
+            return
+        }
         wordRaw = raw
+        wordTail = tail
+        nextWordContext = predictFrom
         currentWord = raw.lowercase(Locale.ROOT)
+        syncTapTrace()
+        refreshLetterPrior()
         currentPreviousWord = previous
         updateSuggestions()
+    }
+
+    private fun readWordAfterCaret(): String = try {
+        WordTokens.leading(
+            activeConnection()?.getTextAfterCursor(WORD_LOOKBACK, 0)?.toString().orEmpty()
+        )
+    } catch (_: Exception) {
+        ""
     }
 
     /** Trailing word before the cursor, including internal hyphens. */
@@ -1287,10 +1487,14 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     private fun clearWordState() {
         currentWord = ""
         wordRaw = ""
+        wordTail = ""
+        nextWordContext = null
         currentPreviousWord = null
         suggestionJob?.cancel()
         clearSwipeState()
+        clearTapTrace()
         if (::keyboard.isInitialized) keyboard.suggestions = emptyList()
+        if (::prediction.isInitialized) refreshLetterPrior("")
     }
 
     private fun clearSwipeState() {
@@ -1314,19 +1518,33 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
             keyboard.suggestions = emptyList()
             return
         }
-        val prefix = currentWord
+        val prefix = currentWord + wordTail.lowercase(Locale.ROOT)
         if (prefix.isEmpty()) {
             suggestionJob?.cancel()
             keyboard.suggestions = emptyList()
+            val from = nextWordContext ?: return
+            if (!spacing.enabled) return
+            val language = keyboard.russian
+            suggestionJob = scope.launch {
+                val result = prediction.predictNext(from, language)
+                if (::keyboard.isInitialized && currentWord.isEmpty() && wordTail.isEmpty() &&
+                    nextWordContext == from && keyboard.russian == language &&
+                    !keyboard.symbols && swipeCandidates.isEmpty()
+                ) {
+                    keyboard.suggestions = result
+                }
+            }
             return
         }
         val language = keyboard.russian
         val previous = currentPreviousWord
         suggestionJob?.cancel()
+        val taps = if (wordTail.isEmpty()) tapContextFor(prefix) else null
         suggestionJob = scope.launch {
-            val result = prediction.suggestions(prefix, language, previous)
+            val result = prediction.suggestions(prefix, language, previous, taps, touchModel)
             val swipePanel = swipeCandidates.isNotEmpty()
-            if (::keyboard.isInitialized && currentWord == prefix &&
+            if (::keyboard.isInitialized &&
+                currentWord + wordTail.lowercase(Locale.ROOT) == prefix &&
                 currentPreviousWord == previous &&
                 keyboard.russian == language && !keyboard.symbols && !swipePanel
             ) {
@@ -1658,7 +1876,11 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         const val STATUS_MESSAGE_MILLIS = 2_600L
         const val SWIPE_BACKSPACE_WINDOW_MS = 5_000L
         const val OWN_SELECTION_WINDOW_MS = 800L
+        const val TOUCH_OFFSETS = "touch_offsets.tsv"
         const val MAX_SPACE_DRAG_STEPS = 40
+
+        /** A letter followed by spaces only (no newline or punctuation) right before the caret. */
+        val AFTER_WORD_AND_SPACE = Regex("\\p{L} +$")
 
         val TRAILING_WORD = Regex("\\s*\\S+\\s*$")
     }

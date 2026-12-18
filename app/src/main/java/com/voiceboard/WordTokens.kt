@@ -28,6 +28,32 @@ object WordTokens {
         return start
     }
 
+    /**
+     * Length of the word fragment that starts [text], i.e. the letters directly after the caret.
+     * A hyphen belongs to the fragment only between two letters, mirroring [trailingStart].
+     */
+    fun leadingEnd(text: CharSequence): Int {
+        var end = 0
+        while (end < text.length) {
+            val next = text[end]
+            if (next.isLetter()) {
+                end++
+                continue
+            }
+            if (next == '-' && end >= 1 && text[end - 1].isLetter() &&
+                end + 1 < text.length && text[end + 1].isLetter()
+            ) {
+                end++
+                continue
+            }
+            break
+        }
+        return end
+    }
+
+    /** Word fragment that starts [text] (the rest of the word after the caret). */
+    fun leading(text: CharSequence): String = text.substring(0, leadingEnd(text))
+
     /** Word that ends [text], including internal hyphens. */
     fun trailing(text: CharSequence): String = text.substring(trailingStart(text))
 

@@ -33,12 +33,13 @@ import kotlin.math.min
 class PredictionEngine(
     private val context: Context,
     private val scope: CoroutineScope,
-    private val userFile: File = File(context.filesDir, USER_WORDS)
+    private val userFile: File = File(context.filesDir, USER_WORDS),
+    private val userBigramFile: File = File(userFile.parentFile, userFile.nameWithoutExtension + "_pairs.tsv")
 ) {
 
     private val russian = CompactTrie()
     private val english = CompactTrie()
-    private val russianCosts = LayoutCosts(RU_NEIGHBOURS)
+    private val russianCosts = LayoutCosts(RU_NEIGHBOURS, RU_SOUND_ALIKE)
     private val englishCosts = LayoutCosts(EN_NEIGHBOURS)
 
     @Volatile
@@ -67,6 +68,11 @@ class PredictionEngine(
     private val userLock = Any()
     /** Keyed by the ё-folded spelling, so «ёлка» and «елка» share one personal entry. */
     private val userEntries = HashMap<String, UserEntry>()
+
+    /** Personal word pairs: ё-folded previous word -> ё-folded next word -> count. */
+    private val userBigrams = HashMap<String, HashMap<String, Int>>()
+    @Volatile
+    private var userBigramDirty = false
     @Volatile
     private var userDirty = false
     @Volatile
@@ -151,6 +157,24 @@ class PredictionEngine(
         scheduleUserSave()
     }
 
+    /**
+     * Remembers that [word] followed [previousWord]. Personal pairs drive next-word prediction
+     * and rerank completions, so phrases the user writes often surface after a few uses.
+     */
+    fun learnBigram(previousWord: String, word: String, russianLayout: Boolean) {
+        val previous = sanitize(previousWord) ?: return
+        val next = sanitize(word) ?: return
+        if (!sameScript(previous, russianLayout) || !sameScript(next, russianLayout)) return
+        val previousKey = foldYo(previous)
+        val nextKey = foldYo(next)
+        synchronized(userLock) {
+            val followers = userBigrams.getOrPut(previousKey) { HashMap(4) }
+            followers[nextKey] = (followers[nextKey] ?: 0) + 1
+            userBigramDirty = true
+        }
+        scheduleUserSave()
+    }
+
     /** True when the shipped dictionary already contains [word] in the active layout. */
     private fun containsInDictionary(word: String, russianLayout: Boolean): Boolean {
         if (!ready) return false
@@ -190,7 +214,9 @@ class PredictionEngine(
     suspend fun suggestions(
         prefix: String,
         russianLayout: Boolean,
-        previousWord: String? = null
+        previousWord: String? = null,
+        taps: TouchModel.TapContext? = null,
+        touch: TouchModel? = null
     ): List<String> = withContext(Dispatchers.Default) {
         if (!ready) return@withContext emptyList()
         val query = normalize(prefix, russianLayout)
@@ -202,15 +228,41 @@ class PredictionEngine(
         val frequencies = trie.frequencies ?: return@withContext emptyList()
         val logFrequencies = trie.logFrequencies ?: return@withContext emptyList()
 
-        val ids = LinkedHashSet<Int>(48)
-        // Exact prefix completions always win: fuzzy candidates only fill in when the typed
-        // prefix itself is unknown, which is what a typo looks like. Otherwise a frequent word
-        // two adjacent keys away («пока» for «елка») would crowd out the real completion.
-        val hasExactPrefix = trie.exactIds(query, ids)
-        if (!hasExactPrefix) trie.fuzzyIds(query, costs, ids)
-
         val previousKey = previousWord?.let { normalize(it, russianLayout) }?.takeIf { it.isNotEmpty() }
         val bigramNext = if (russianLayout) previousKey?.let { russianBigrams?.next(it) } else null
+        val userNext = previousKey?.let { userBigramsFor(it) }
+
+        val ids = LinkedHashSet<Int>(96)
+        val hasExactPrefix = trie.exactIds(query, ids, EXACT_CANDIDATES)
+        val typedId = trie.idOf(query)
+        // Fuzzy corrections are searched even when the typed letters are a valid prefix: corpora
+        // contain misspellings («пожалуста», «зделать»), and most typos of a long word are still
+        // the prefix of some rare word. Short prefixes stay exact-only to keep the panel calm.
+        if (!hasExactPrefix || query.length >= MIN_FUZZY_WITH_PREFIX) {
+            trie.fuzzyIds(query, costs, ids)
+        }
+        // Where exactly each letter was tapped. A tap on the border between two keys also looks up
+        // the completions of its other reading, so «ло|по» both get a chance.
+        val spatial = if (touch != null && taps != null && taps.size == query.length) taps else null
+        if (spatial != null && touch != null) {
+            for (variant in tapVariants(query, spatial, touch)) {
+                trie.exactIds(variant, ids, VARIANT_CANDIDATES)
+            }
+        }
+        // Words that usually follow the previous word join the pool even when they are not among
+        // the most frequent completions of the prefix.
+        bigramNext?.forEach { next ->
+            if (next.word.startsWith(query)) {
+                val id = trie.idOf(next.word)
+                if (id >= 0) ids.add(id)
+            }
+        }
+        userNext?.forEach { (key, _) ->
+            if (key.startsWith(query)) {
+                val id = trie.idOf(key)
+                if (id >= 0) ids.add(id)
+            }
+        }
 
         val rowA = IntArray(MAX_WORD_LENGTH + 1)
         val rowB = IntArray(MAX_WORD_LENGTH + 1)
@@ -230,13 +282,21 @@ class PredictionEngine(
             if (cost < minCost) minCost = cost
             position++
         }
-        // The bigram bonus is scaled by the strongest pair among the *closest* candidates. Noise
+        // The bigram bonus is scaled by the strongest pair among the plausible candidates. Noise
         // from fuzzy candidates at a higher edit cost must not dilute it.
         var maxBigram = 0
         for (index in costOf.indices) {
-            if (costOf[index] == minCost && bigramOf[index] > maxBigram) {
+            if (costOf[index] <= minCost + 1 && bigramOf[index] > maxBigram) {
                 maxBigram = bigramOf[index]
             }
+        }
+        val maxCost = maxCostFor(query.length)
+        // A typed string that is itself a dictionary word is probably intended; a correction has
+        // to be clearly more likely than the word as typed to be offered above completions.
+        val typedPenalty = if (typedId >= 0) {
+            KNOWN_TYPED_PENALTY + 0.5f * logFrequencies[typedId]
+        } else {
+            0f
         }
 
         val scored = ArrayList<Scored>(ids.size + 8)
@@ -247,10 +307,10 @@ class PredictionEngine(
             val cost = costOf[position]
             val bigram = bigramOf[position]
             position++
-            if (cost > MAX_COST) continue
+            if (cost > maxCost) continue
             // Keep the panel precise: once a cheap correction exists, candidates another full
-            // edit step away are noise rather than suggestions.
-            if (cost > minCost + 1) continue
+            // edit step away are noise rather than suggestions. Exact completions always stay.
+            if (cost > 0 && cost > minCost + 2) continue
             val display = displayWord(word, russianLayout)
             val exactTyped = word.equals(prefix, ignoreCase = true)
             // A suggestion that repeats the typed spelling exactly adds nothing, unless the
@@ -258,27 +318,160 @@ class PredictionEngine(
             // The ё twin of the typed word is different text and stays: «елка» -> «ёлка».
             if (exactTyped && display == word) continue
             val key = if (russianLayout) foldYo(word) else word
-            knownKeys.add(key)
-            var score = logFrequencies[id] - COST_PENALTY[cost]
+            if (!knownKeys.add(key)) continue
+            val spatialPenalty = if (spatial != null && touch != null && cost > 0) {
+                substitutionPenalty(query, key, spatial, touch)
+            } else {
+                null
+            }
+            var score = logFrequencies[id] -
+                (spatialPenalty ?: COST_PENALTY[min(cost, COST_PENALTY.lastIndex)])
             if (exactTyped) score += EXACT_PROPER_BONUS
+            if (cost > 0) {
+                score -= typedPenalty * 0.5f
+                // A correction for a word that was typed in full should be about as long as what
+                // was typed; long completions of a fuzzy prefix are guesses.
+                val extra = key.length - query.length - 1
+                if (extra > 0) score -= FUZZY_EXTENSION_PENALTY * extra
+            }
             // The first letter is a strong anchor: «привет» is a far better correction for
             // «превет» than the much closer by keys but unrelated «креветки».
             if (key.firstOrNull() != query.firstOrNull()) score -= FIRST_LETTER_PENALTY
             score += personalBoost(key)
-            if (cost == minCost && bigram > 0 && maxBigram > 0) {
-                score += BIGRAM_WEIGHT * bigram / maxBigram
+            if (cost <= minCost + 1 && bigram > 0 && maxBigram > 0) {
+                score += BIGRAM_WEIGHT * ln(1f + bigram) / ln(1f + maxBigram)
             }
+            score += userBigramBoost(userNext, key)
             if (russianLayout && word.indexOf('ё') >= 0) score += YO_BONUS
-            scored.add(Scored(word, score, frequencies[id]))
+            scored.add(Scored(word, score, frequencies[id], cost == 0))
         }
 
-        addUserCandidates(query, prefix, russianLayout, bigramNext, maxBigram, knownKeys, scored)
+        addUserCandidates(query, prefix, russianLayout, bigramNext, maxBigram, userNext, knownKeys, scored)
         scored.sortWith(
             compareByDescending<Scored> { it.score }
                 .thenByDescending { it.frequency }
                 .thenBy { it.word }
         )
-        scored.take(SUGGESTION_LIMIT).map { displayWord(it.word, russianLayout) }
+        val top = ArrayList(scored.take(SUGGESTION_LIMIT))
+        // Keep one real completion of what was typed in the panel when corrections fill it.
+        if (top.size == SUGGESTION_LIMIT && top.none { it.exact }) {
+            scored.firstOrNull { it.exact }?.let { top[SUGGESTION_LIMIT - 1] = it }
+        }
+        top.map { displayWord(it.word, russianLayout) }
+    }
+
+    /**
+     * Next-word prediction after a finished word and a space: the most likely followers of
+     * [previousWord] from the shipped bigram table and from the user's own word pairs.
+     */
+    suspend fun predictNext(
+        previousWord: String,
+        russianLayout: Boolean
+    ): List<String> = withContext(Dispatchers.Default) {
+        if (!ready) return@withContext emptyList()
+        val previousKey = normalize(previousWord, russianLayout)
+        if (previousKey.isEmpty()) return@withContext emptyList()
+        val trie = if (russianLayout) russian else english
+        val words = trie.words ?: return@withContext emptyList()
+        val bigramNext = if (russianLayout) russianBigrams?.next(previousKey) else null
+        val userNext = userBigramsFor(previousKey)
+        val scores = LinkedHashMap<String, Float>()
+        val display = HashMap<String, String>()
+        val total = bigramNext?.sumOf { it.count } ?: 0
+        if (bigramNext != null && total >= MIN_PREDICTION_EVIDENCE) {
+            for (next in bigramNext) {
+                if (next.count < 2 || next.word in PREDICTION_STOPLIST) continue
+                val id = trie.idOf(next.word)
+                display[next.word] = if (id >= 0) words[id] else next.word
+                scores[next.word] = ln(next.count.toFloat() / total)
+            }
+        }
+        if (userNext != null) {
+            val userTotal = userNext.sumOf { it.second }.coerceAtLeast(1)
+            for ((key, count) in userNext) {
+                if (count < MIN_USER_BIGRAM_FOR_PREDICTION) continue
+                val own = ln(count.toFloat() / userTotal) + USER_PREDICTION_BONUS
+                scores[key] = maxOf(scores[key] ?: Float.NEGATIVE_INFINITY, own)
+                if (key !in display) {
+                    val id = trie.idOf(key)
+                    display[key] = if (id >= 0) words[id] else userDisplay(key) ?: key
+                }
+            }
+        }
+        scores.entries
+            .sortedByDescending { it.value }
+            .take(SUGGESTION_LIMIT)
+            .map { displayWord(display[it.key] ?: it.key, russianLayout) }
+    }
+
+    /**
+     * Alternative spellings of [query] where an ambiguous tap is read as its neighbouring key.
+     * At most the two most ambiguous taps are varied, which keeps the lookups to a handful.
+     */
+    private fun tapVariants(
+        query: String,
+        taps: TouchModel.TapContext,
+        touch: TouchModel
+    ): List<String> {
+        val options = ArrayList<Pair<Int, Char>>(4)
+        for (index in query.indices) {
+            for (letter in touch.alternatives(taps, index, query[index])) {
+                options.add(index to foldYo(letter.toString())[0])
+            }
+        }
+        if (options.isEmpty()) return emptyList()
+        val chosen = options.sortedBy { (index, letter) ->
+            touch.substitutionPenalty(taps, index, query[index], letter)
+        }.take(MAX_TAP_VARIANTS)
+        val result = ArrayList<String>(chosen.size + 1)
+        for ((index, letter) in chosen) {
+            val chars = query.toCharArray()
+            chars[index] = letter
+            result.add(String(chars))
+        }
+        if (chosen.size >= 2 && chosen[0].first != chosen[1].first) {
+            val chars = query.toCharArray()
+            chars[chosen[0].first] = chosen[0].second
+            chars[chosen[1].first] = chosen[1].second
+            result.add(String(chars))
+        }
+        return result
+    }
+
+    /**
+     * Spatial cost of reading the typed letters as the prefix of [key] when the two differ only
+     * by substitutions; null when insertions/deletions are needed (the edit-distance penalty then
+     * applies as before).
+     */
+    private fun substitutionPenalty(
+        query: String,
+        key: String,
+        taps: TouchModel.TapContext,
+        touch: TouchModel
+    ): Float? {
+        if (key.length < query.length) return null
+        var penalty = 0f
+        var substitutions = 0
+        for (index in query.indices) {
+            val typed = query[index]
+            val wanted = key[index]
+            if (typed == wanted) continue
+            substitutions++
+            if (substitutions > MAX_SPATIAL_SUBSTITUTIONS) return null
+            penalty += touch.substitutionPenalty(taps, index, typed, wanted)
+        }
+        return if (substitutions == 0) null else penalty
+    }
+
+    /**
+     * Probability of each letter being the next one after [prefix]: the mass of the most frequent
+     * word below each child of the prefix node. Null when the prefix is not in the dictionary,
+     * so an unknown word (a name, a password) is never steered.
+     */
+    fun nextLetterPrior(prefix: String, russianLayout: Boolean): Map<Char, Float>? {
+        if (!ready) return null
+        val trie = if (russianLayout) russian else english
+        return trie.childMass(normalize(prefix, russianLayout))
     }
 
     /** User words that complete the prefix; they are not part of the shipped trie. */
@@ -288,6 +481,7 @@ class PredictionEngine(
         russianLayout: Boolean,
         bigramNext: Array<BigramTable.Next>?,
         maxBigram: Int,
+        userNext: List<Pair<String, Int>>?,
         knownKeys: MutableSet<String>,
         out: MutableList<Scored>
     ) {
@@ -306,8 +500,11 @@ class PredictionEngine(
                 0.6f * ln(1f + candidate.typed) +
                 0.7f * ln(1f + candidate.selected)
             val bigram = bigramCount(bigramNext, candidate.key)
-            if (bigram > 0 && maxBigram > 0) score += BIGRAM_WEIGHT * bigram / maxBigram
-            out.add(Scored(candidate.word, score, 0))
+            if (bigram > 0 && maxBigram > 0) {
+                score += BIGRAM_WEIGHT * ln(1f + bigram) / ln(1f + maxBigram)
+            }
+            score += userBigramBoost(userNext, candidate.key)
+            out.add(Scored(candidate.word, score, 0, true))
         }
     }
 
@@ -315,6 +512,33 @@ class PredictionEngine(
         if (next == null) return 0
         for (item in next) if (item.word == key) return item.count
         return 0
+    }
+
+    /** The user's own followers of [previousKey], most frequent first; null when none. */
+    private fun userBigramsFor(previousKey: String): List<Pair<String, Int>>? =
+        synchronized(userLock) {
+            val next = userBigrams[previousKey] ?: return@synchronized null
+            if (next.isEmpty()) null else next.entries
+                .sortedByDescending { it.value }
+                .map { it.key to it.value }
+        }
+
+    /** Context boost for a pair the user has written before («я тебе» -> «позвоню»). */
+    private fun userBigramBoost(userNext: List<Pair<String, Int>>?, key: String): Float {
+        if (userNext == null) return 0f
+        for ((word, count) in userNext) {
+            if (word == key) return min(MAX_USER_BIGRAM_BOOST, USER_BIGRAM_WEIGHT * ln(1f + count))
+        }
+        return 0f
+    }
+
+    private fun userDisplay(key: String): String? = synchronized(userLock) { userEntries[key]?.word }
+
+    /** Typo budget by query length: short prefixes allow one cheap slip, long words two edits. */
+    private fun maxCostFor(length: Int): Int = when {
+        length <= 3 -> 2
+        length <= 5 -> 3
+        else -> MAX_COST
     }
 
     private fun personalBoost(key: String): Float = synchronized(userLock) {
@@ -440,9 +664,60 @@ class PredictionEngine(
         null
     }
 
+    private fun readUserBigrams() {
+        if (!userBigramFile.exists()) return
+        try {
+            userBigramFile.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                lines.forEach { line ->
+                    val parts = line.split('\t')
+                    if (parts.size < 3) return@forEach
+                    val count = parts[2].toIntOrNull() ?: return@forEach
+                    if (count <= 0 || parts[0].isEmpty() || parts[1].isEmpty()) return@forEach
+                    synchronized(userLock) {
+                        userBigrams.getOrPut(parts[0]) { HashMap(4) }[parts[1]] = count
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "personal word pairs read failed", e)
+        }
+    }
+
+    private fun writeUserBigrams() {
+        if (!userBigramDirty) return
+        val snapshot = synchronized(userLock) {
+            val all = ArrayList<Triple<String, String, Int>>()
+            for ((previous, followers) in userBigrams) {
+                for ((next, count) in followers) all.add(Triple(previous, next, count))
+            }
+            all.sortWith(compareByDescending<Triple<String, String, Int>> { it.third }
+                .thenBy { it.first }.thenBy { it.second })
+            all.take(MAX_USER_BIGRAMS)
+        }
+        synchronized(userWriteLock) {
+            try {
+                userBigramFile.parentFile?.mkdirs()
+                userBigramFile.bufferedWriter(Charsets.UTF_8).use { writer ->
+                    for ((previous, next, count) in snapshot) {
+                        writer.write(previous)
+                        writer.write("\t")
+                        writer.write(next)
+                        writer.write("\t")
+                        writer.write(count.toString())
+                        writer.write("\n")
+                    }
+                }
+                userBigramDirty = false
+            } catch (e: Exception) {
+                Log.w(TAG, "personal word pairs write failed", e)
+            }
+        }
+    }
+
     private fun readUserWords() {
         if (userLoadStarted) return
         userLoadStarted = true
+        readUserBigrams()
         if (!userFile.exists()) return
         try {
             userFile.bufferedReader(Charsets.UTF_8).useLines { lines ->
@@ -475,6 +750,7 @@ class PredictionEngine(
     }
 
     private fun writeUserWords() {
+        writeUserBigrams()
         if (!userDirty) return
         val snapshot = synchronized(userLock) {
             userEntries.values
@@ -530,7 +806,9 @@ class PredictionEngine(
     private data class Scored(
         val word: String,
         val score: Float,
-        val frequency: Int
+        val frequency: Int,
+        /** True for a completion of the typed letters, false for a typo correction. */
+        val exact: Boolean
     )
 
     private class BigramTable(private val map: HashMap<String, Array<Next>>) {
@@ -546,7 +824,10 @@ class PredictionEngine(
      * for speed: an adjacent-key typo costs 1, any other substitution 2, an insertion/deletion 2,
      * and a transposition 1.
      */
-    private class LayoutCosts(neighbours: Map<Char, String>) {
+    private class LayoutCosts(
+        neighbours: Map<Char, String>,
+        soundAlike: List<String> = emptyList()
+    ) {
         private val positionOf = IntArray(CHAR_INDEX_SIZE) { -1 }
         private val letterCount: Int
         private val adjacent: BooleanArray
@@ -567,6 +848,13 @@ class PredictionEngine(
                     mark(letter, neighbour)
                     mark(neighbour, letter)
                 }
+            }
+            // Spelling errors that come from pronunciation rather than from the finger: unstressed
+            // vowels (молоко/малако, извини/извени) and paired consonants (сделать/зделать) cost
+            // the same as hitting a neighbouring key.
+            for (pair in soundAlike) {
+                mark(pair[0], pair[1])
+                mark(pair[1], pair[0])
             }
         }
 
@@ -593,7 +881,8 @@ class PredictionEngine(
         private var top1 = IntArray(INITIAL_NODES) { -1 }
         private var top2 = IntArray(INITIAL_NODES) { -1 }
         private var top3 = IntArray(INITIAL_NODES) { -1 }
-        private var terminal = BooleanArray(INITIAL_NODES)
+        /** Id of the word that ends at the node (the most frequent one for ё twins), or -1. */
+        private var terminal = IntArray(INITIAL_NODES) { -1 }
         private var nodes = 1
 
         private var pendingWords: ArrayList<String>? = ArrayList(1024)
@@ -629,7 +918,8 @@ class PredictionEngine(
                 node = child
                 offer(node, id, frequency)
             }
-            terminal[node] = true
+            val existing = terminal[node]
+            if (existing == -1 || frequency > frequencyOf(existing)) terminal[node] = id
         }
 
         /** Publishes the built arrays and drops the temporary builders. */
@@ -658,6 +948,33 @@ class PredictionEngine(
         /** Exact word lookup (the path is already ё-folded for Russian). */
         fun contains(path: String): Boolean {
             val node = find(path) ?: return false
+            return terminal[node] >= 0
+        }
+
+        /** Relative frequency of each next letter below [prefix], or null for an unknown prefix. */
+        fun childMass(prefix: String): Map<Char, Float>? {
+            val node = find(prefix) ?: return null
+            val freq = frequencies ?: return null
+            val result = HashMap<Char, Float>(16)
+            var total = 0f
+            var child = firstChild[node]
+            while (child != -1) {
+                val top = top1[child]
+                if (top >= 0) {
+                    val mass = freq[top].toFloat()
+                    result[chars[child]] = mass
+                    total += mass
+                }
+                child = nextSibling[child]
+            }
+            if (total <= 0f) return null
+            for (entry in result.entries) entry.setValue(entry.value / total)
+            return result
+        }
+
+        /** Id of the dictionary word spelled [path] (ё-folded for Russian), or -1. */
+        fun idOf(path: String): Int {
+            val node = find(path) ?: return -1
             return terminal[node]
         }
 
@@ -667,10 +984,32 @@ class PredictionEngine(
             return SwipeLexicon.build(allWords, allFrequencies, russian)
         }
 
-        /** Adds the three most frequent words of the subtree rooted at the prefix. */
-        fun exactIds(prefix: String, out: MutableCollection<Int>): Boolean {
-            val node = find(prefix) ?: return false
-            appendTop(node, out)
+        /**
+         * Adds roughly the [limit] most frequent words of the subtree rooted at the prefix. Every
+         * node knows the top three words below it, so a best-first walk ordered by those words
+         * reaches the frequent completions after a few dozen nodes. A deep candidate list is what
+         * lets the previous word and the personal dictionary promote a less frequent form
+         * («на рабо» -> «работе») that is not among the three globally most frequent ones.
+         */
+        fun exactIds(prefix: String, out: MutableCollection<Int>, limit: Int): Boolean {
+            val start = find(prefix) ?: return false
+            val freq = frequencies ?: return true
+            val queue = java.util.PriorityQueue<Int>(32) { a, b ->
+                freq[top1[b]].compareTo(freq[top1[a]])
+            }
+            queue.add(start)
+            var visited = 0
+            val target = out.size + limit
+            while (queue.isNotEmpty() && out.size < target && visited < MAX_EXACT_NODES) {
+                val node = queue.poll()
+                visited++
+                appendTop(node, out)
+                var child = firstChild[node]
+                while (child != -1) {
+                    if (top1[child] >= 0) queue.add(child)
+                    child = nextSibling[child]
+                }
+            }
             return true
         }
 
@@ -783,6 +1122,7 @@ class PredictionEngine(
             top1[index] = -1
             top2[index] = -1
             top3[index] = -1
+            terminal[index] = -1
             return index
         }
 
@@ -799,6 +1139,7 @@ class PredictionEngine(
 
         private companion object {
             const val INITIAL_NODES = 16_384
+            const val MAX_EXACT_NODES = 96
         }
     }
 
@@ -823,6 +1164,19 @@ class PredictionEngine(
         const val USER_SAVE_DELAY_MILLIS = 700L
 
         const val MAX_COST = 4
+        const val EXACT_CANDIDATES = 24
+        const val VARIANT_CANDIDATES = 8
+        const val MAX_TAP_VARIANTS = 3
+        const val MAX_SPATIAL_SUBSTITUTIONS = 2
+        const val MIN_FUZZY_WITH_PREFIX = 4
+        const val KNOWN_TYPED_PENALTY = 0.4f
+        const val FUZZY_EXTENSION_PENALTY = 0.35f
+        const val MAX_USER_BIGRAMS = 5000
+        const val USER_BIGRAM_WEIGHT = 0.6f
+        const val MAX_USER_BIGRAM_BOOST = 1.6f
+        const val MIN_PREDICTION_EVIDENCE = 8
+        const val MIN_USER_BIGRAM_FOR_PREDICTION = 2
+        const val USER_PREDICTION_BONUS = 0.7f
         const val MAX_EXTRA_SHORT = 2
         const val MIN_FUZZY_LENGTH = 2
         const val INDEL_COST = 2
@@ -832,6 +1186,22 @@ class PredictionEngine(
         const val CHAR_INDEX_SIZE = 0x0500
 
         val COST_PENALTY = floatArrayOf(0f, 1.1f, 2.0f, 2.8f, 3.4f)
+
+        /**
+         * The shipped pairs come from Tatoeba, whose example sentences are full of «Том», «Мэри»
+         * and «Бостон». Those stay usable for reranking typed prefixes, but are never offered as
+         * an unprompted next word.
+         */
+        val PREDICTION_STOPLIST = setOf(
+            "том", "тома", "тому", "томом", "томе", "мэри", "бостон", "бостоне", "бостона",
+            "бостоном", "джон", "джона", "джону"
+        )
+
+        /** Letter pairs Russian writers confuse by ear: unstressed vowels, voiced/voiceless. */
+        val RU_SOUND_ALIKE = listOf(
+            "оа", "еи", "ия", "ея", "иы", "еэ", "шщ",
+            "дт", "зс", "бп", "гк", "вф", "жш"
+        )
 
         /** Physical neighbours on ЙЦУКЕН; the last row is offset one column to the right. */
         val RU_NEIGHBOURS = mapOf(
