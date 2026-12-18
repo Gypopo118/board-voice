@@ -202,6 +202,21 @@
             android:layout_marginTop="12dp"
             android:text="@string/sw_auto_space" />
 
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/swAutocorrect"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/sw_autocorrect" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="@string/sw_autocorrect_sub"
+            android:textAppearance="?attr/textAppearanceBodySmall"
+            android:textColor="?android:attr/textColorSecondary" />
+
         <!-- Prompt -->
         <TextView
             android:layout_width="wrap_content"

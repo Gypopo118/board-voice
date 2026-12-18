@@ -24,6 +24,7 @@ object Prefs {
     const val USE_DEEPSEEK = "use_deepseek"
     const val LANGUAGE = "language"
     const val AUTO_SPACE = "auto_space"
+    const val AUTOCORRECT = "autocorrect"
     const val PROMPT = "prompt"
     const val MAGIC_PROMPT = "magic_prompt"
 
@@ -108,4 +109,7 @@ object Prefs {
     fun useDeepseek(context: Context): Boolean = get(context).getBoolean(USE_DEEPSEEK, true)
 
     fun autoSpace(context: Context): Boolean = get(context).getBoolean(AUTO_SPACE, true)
+
+    /** Automatic correction of a finished word on space/punctuation; on by default. */
+    fun autocorrect(context: Context): Boolean = get(context).getBoolean(AUTOCORRECT, true)
 }

@@ -315,6 +315,35 @@ class PredictionEngineTest {
     }
 
     @Test
+    fun autocorrectsClearTyposOnly() {
+        val engine = engine()
+        assertEquals("привет", engine.autocorrection("превет", true))
+        assertEquals("человек", engine.autocorrection("чилавек", true))
+        assertEquals("сделать", engine.autocorrection("зделать", true))
+        assertEquals("вообще", engine.autocorrection("вообщем", true))
+        // Correct words, rare short words, prefixes of longer words and ambiguous typos stay.
+        for (word in listOf("привет", "модем", "дынь", "маса", "приве", "хорош", "скажы", "кот")) {
+            assertEquals("changed $word", null, engine.autocorrection(word, true))
+        }
+    }
+
+    @Test
+    fun aRejectedCorrectionIsNotRepeated() {
+        val engine = engine()
+        assertEquals("привет", engine.autocorrection("превет", true))
+        engine.rejectCorrection("превет", true)
+        assertEquals(null, engine.autocorrection("превет", true))
+        assertTrue(engine.userWords().any { it.word == "превет" })
+    }
+
+    @Test
+    fun wordsTheUserTypesAreNeverAutocorrected() {
+        val engine = engine()
+        engine.learnWord("чилавек", true)
+        assertEquals(null, engine.autocorrection("чилавек", true))
+    }
+
+    @Test
     fun suggestionLatencyStaysWithinBudget() {
         val engine = engine()
         val prefixes = listOf(

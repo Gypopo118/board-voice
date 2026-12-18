@@ -317,7 +317,10 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
             clearWordState()
         } else {
             refreshWord()
-            if (manualMove) refreshAutoShiftFromContext()
+            if (manualMove) {
+                pendingRevert = null
+                refreshAutoShiftFromContext()
+            }
         }
     }
 
@@ -419,6 +422,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     }
 
     override fun onSuggestion(word: String) {
+        pendingRevert = null
         val swipe = currentSwipeContext()
         val head = if (swipe != null) swipe.raw else readTrailingWord()
         val chosen = caseSuggestion(word, head)
@@ -844,6 +848,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     }
 
     private fun typeLetter(key: KeyboardCanvasView.Key) {
+        pendingRevert = null
         val start = beginHistoryEdit()
         spacingBeforeLetter = spacing.state
         val abbreviationContinuation = key.label.length == 1 &&
@@ -1106,9 +1111,11 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
      * The next word will receive the phantom space instead: `слово, слово`.
      */
     private fun insertPunctuation(mark: String, dropLeadingSpace: Boolean = false) {
+        pendingRevert = null
         // Sticky punctuation can withdraw the weak space and then write the mark: one batch.
         if (compoundEdit {
                 if (activeConnection() == null) return@compoundEdit
+                if (mark.firstOrNull() in AUTOCORRECT_MARKS) applyAutocorrection()
                 learnCurrentWord()
                 spacing.commitStickyPunctuation(mark, dropLeadingSpace)
             } == null
@@ -1157,9 +1164,73 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
 
     private fun commitSpace() {
         if (activeConnection() == null) return
-        learnCurrentWord()
-        spacing.commitSpace()
+        var correction: AutoCorrection? = null
+        compoundEdit {
+            correction = applyAutocorrection()
+            learnCurrentWord()
+            spacing.commitSpace()
+        }
         clearWordState()
+        pendingRevert = correction
+    }
+
+    /** A word the space key just corrected; Backspace right after it restores what was typed. */
+    private data class AutoCorrection(val original: String, val corrected: String)
+
+    private var pendingRevert: AutoCorrection? = null
+
+    /**
+     * Replaces the finished word by its automatic correction when the setting is on and the engine
+     * is confident. Only words typed key by key are touched: gesture-typed words, picked
+     * suggestions, words with inner capitals, Caps Lock and fields that ask for no suggestions are
+     * left alone. Runs inside the space/punctuation edit, so one ↶ undoes both.
+     */
+    private fun applyAutocorrection(): AutoCorrection? {
+        if (!::keyboard.isInitialized || keyboard.symbols || !spacing.enabled) return null
+        if (!Prefs.autocorrect(this)) return null
+        val info = currentInputEditorInfo ?: return null
+        if ((info.inputType and InputType.TYPE_MASK_CLASS) != InputType.TYPE_CLASS_TEXT) return null
+        if ((info.inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0) return null
+        if (swipeWord != null || wordTail.isNotEmpty() || caps) return null
+        val typed = readTrailingWord()
+        if (typed.isEmpty() || typed.drop(1).any { it.isUpperCase() }) return null
+        val lower = typed.lowercase(Locale.ROOT)
+        if (traceLetters() != lower) return null
+        val corrected = prediction.autocorrection(
+            typed,
+            keyboard.russian,
+            currentPreviousWord,
+            tapContextFor(lower),
+            touchModel
+        ) ?: return null
+        val cased = caseSuggestion(corrected, typed)
+        if (cased == typed) return null
+        spacing.replaceRaw(typed.length, cased)
+        wordRaw = cased
+        currentWord = cased.lowercase(Locale.ROOT)
+        return AutoCorrection(typed, cased)
+    }
+
+    /**
+     * Backspace right after an automatic correction brings back the typed word (without the space)
+     * and stops correcting that spelling, like Gboard.
+     */
+    private fun revertAutocorrection(): Boolean {
+        val revert = pendingRevert ?: return false
+        pendingRevert = null
+        val expected = revert.corrected + " "
+        val done = compoundEdit { connection ->
+            if (!connection.getSelectedText(0).isNullOrEmpty()) return@compoundEdit false
+            if (textBefore(connection, expected.length) != expected) return@compoundEdit false
+            recordEdit { spacing.replaceRaw(expected.length, revert.original) }
+            true
+        } ?: false
+        if (!done) return false
+        prediction.rejectCorrection(revert.original, keyboard.russian)
+        clearWordState()
+        refreshWord()
+        refreshAutoShiftFromContext()
+        return true
     }
 
     /**
@@ -1275,6 +1346,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     }
 
     private fun deleteOnce() {
+        if (revertAutocorrection()) return
         val connection = activeConnection() ?: return
         val beforeState = spacing.undoState()
         val shiftBefore = oneShotShift
@@ -1877,6 +1949,9 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         const val SWIPE_BACKSPACE_WINDOW_MS = 5_000L
         const val OWN_SELECTION_WINDOW_MS = 800L
         const val TOUCH_OFFSETS = "touch_offsets.tsv"
+
+        /** Marks after which a finished word is auto-corrected, like the space key. */
+        val AUTOCORRECT_MARKS = setOf(',', '.', '!', '?', ':', ';')
         const val MAX_SPACE_DRAG_STEPS = 40
 
         /** A letter followed by spaces only (no newline or punctuation) right before the caret. */

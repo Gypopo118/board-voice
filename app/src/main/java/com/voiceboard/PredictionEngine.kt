@@ -69,6 +69,9 @@ class PredictionEngine(
     /** Keyed by the ё-folded spelling, so «ёлка» and «елка» share one personal entry. */
     private val userEntries = HashMap<String, UserEntry>()
 
+    /** Typed spellings whose automatic correction the user undid in this session. */
+    private val rejectedCorrections = HashSet<String>()
+
     /** Personal word pairs: ё-folded previous word -> ё-folded next word -> count. */
     private val userBigrams = HashMap<String, HashMap<String, Int>>()
     @Volatile
@@ -218,15 +221,143 @@ class PredictionEngine(
         taps: TouchModel.TapContext? = null,
         touch: TouchModel? = null
     ): List<String> = withContext(Dispatchers.Default) {
-        if (!ready) return@withContext emptyList()
+        val scored = rank(prefix, russianLayout, previousWord, taps, touch)
+            ?: return@withContext emptyList()
+        val top = ArrayList(scored.take(SUGGESTION_LIMIT))
+        // Keep one real completion of what was typed in the panel when corrections fill it.
+        if (top.size == SUGGESTION_LIMIT && top.none { it.exact }) {
+            scored.firstOrNull { it.exact }?.let { top[SUGGESTION_LIMIT - 1] = it }
+        }
+        top.map { displayWord(it.word, russianLayout) }
+    }
+
+    /**
+     * Automatic correction of a finished word (space or punctuation after it), or null to keep the
+     * word as typed. Deliberately conservative, like Gboard: it only replaces a word that is not in
+     * the dictionary (or is a rare corpus misspelling of a much more frequent word), only by a word
+     * of nearly the same length a small edit away, and only when that correction clearly beats every
+     * other reading. Words the user typed before are never corrected.
+     *
+     * Runs synchronously (a few milliseconds) because the space key must decide immediately.
+     */
+    fun autocorrection(
+        typed: String,
+        russianLayout: Boolean,
+        previousWord: String? = null,
+        taps: TouchModel.TapContext? = null,
+        touch: TouchModel? = null
+    ): String? {
+        if (!ready) return null
+        val query = normalize(typed, russianLayout)
+        if (query.length < AUTOCORRECT_MIN_LENGTH || query.length > MAX_PREFIX) return null
+        for (letter in query) if (!letter.isLetter()) return null
+        if (!sameScript(query, russianLayout)) return null
+        synchronized(userLock) {
+            val own = userEntries[query]
+            if (own != null && (own.typed >= 1 || own.selected >= 1)) return null
+            if (query in rejectedCorrections) return null
+        }
+        val trie = if (russianLayout) russian else english
+        val costs = if (russianLayout) russianCosts else englishCosts
+        val logFrequencies = trie.logFrequencies ?: return null
+        val typedId = trie.idOf(query)
+        if (typedId >= 0 && logFrequencies[typedId] > AUTOCORRECT_KNOWN_MAX_LOG) return null
+        // Short real words («дынь», «маса») are too easy to confuse with frequent neighbours.
+        if (typedId >= 0 && query.length <= AUTOCORRECT_SHORT_LENGTH) return null
+
+        val ranked = rank(typed, russianLayout, previousWord, taps, touch) ?: return null
+        val leader = ranked.firstOrNull() ?: return null
+        if (leader.exact && normalize(leader.word, russianLayout).length > query.length) {
+            // The typed letters are the start of a longer word: completing it is the panel's job.
+            return null
+        }
+        // Re-rank the leading candidates as whole-word replacements: a completion that merely
+        // starts like the typed letters («человека» for «чилавек») is not an alternative to a
+        // correction of the same length («человек»).
+        val budget = if (query.length <= 4) AUTOCORRECT_SHORT_BUDGET else AUTOCORRECT_BUDGET
+        var best: Scored? = null
+        var bestScore = Float.NEGATIVE_INFINITY
+        var secondScore = Float.NEGATIVE_INFINITY
+        for (candidate in ranked.take(AUTOCORRECT_POOL)) {
+            val key = normalize(candidate.word, russianLayout)
+            if (key == query) continue
+            if (kotlin.math.abs(key.length - query.length) > 1) continue
+            val distance = wordCost(query, key, costs)
+            if (distance > budget) continue
+            val score = candidate.score - AUTOCORRECT_DISTANCE_WEIGHT * distance
+            if (score > bestScore) {
+                secondScore = bestScore
+                bestScore = score
+                best = candidate
+            } else if (score > secondScore) {
+                secondScore = score
+            }
+        }
+        val chosen = best ?: return null
+        if (chosen.score < AUTOCORRECT_MIN_SCORE) return null
+        if (bestScore - secondScore < AUTOCORRECT_MARGIN) return null
+        if (typedId >= 0) {
+            val chosenLog = log10(chosen.frequency.coerceAtLeast(1).toDouble()).toFloat()
+            if (chosenLog - logFrequencies[typedId] < AUTOCORRECT_KNOWN_MARGIN) return null
+        }
+        return displayWord(chosen.word, russianLayout)
+    }
+
+    /** Remembers that the user undid a correction of [typed]; it is not corrected again. */
+    fun rejectCorrection(typed: String, russianLayout: Boolean) {
+        val key = normalize(typed, russianLayout)
+        if (key.isEmpty()) return
+        synchronized(userLock) { rejectedCorrections.add(key) }
+        // Two "typed" counts make it a personal word, so it is also offered as a completion.
+        repeat(2) { learnWord(typed, russianLayout) }
+    }
+
+    /** Weighted Damerau-Levenshtein distance between two whole words. */
+    private fun wordCost(query: String, word: String, costs: LayoutCosts): Int {
+        val n = query.length
+        val m = word.length
+        if (n > MAX_WORD_LENGTH || m > MAX_WORD_LENGTH) return Int.MAX_VALUE
+        val rows = Array(3) { IntArray(n + 1) }
+        for (j in 0..n) rows[0][j] = j * INDEL_COST
+        for (i in 1..m) {
+            val current = rows[i % 3]
+            val previous = rows[(i - 1) % 3]
+            val beforePrevious = rows[(i - 2 + 3) % 3]
+            current[0] = i * INDEL_COST
+            for (j in 1..n) {
+                val substitution = costs.substitution(query[j - 1], word[i - 1])
+                var value = min(
+                    min(previous[j] + INDEL_COST, current[j - 1] + INDEL_COST),
+                    previous[j - 1] + substitution
+                )
+                if (i >= 2 && j >= 2 &&
+                    word[i - 1] == query[j - 2] && word[i - 2] == query[j - 1]
+                ) {
+                    value = min(value, beforePrevious[j - 2] + TRANSPOSE_COST)
+                }
+                current[j] = value
+            }
+        }
+        return rows[m % 3][n]
+    }
+
+    /** Scored candidates for [prefix], best first; null when nothing can be looked up. */
+    private fun rank(
+        prefix: String,
+        russianLayout: Boolean,
+        previousWord: String?,
+        taps: TouchModel.TapContext?,
+        touch: TouchModel?
+    ): List<Scored>? {
+        if (!ready) return null
         val query = normalize(prefix, russianLayout)
-        if (query.isEmpty() || query.length > MAX_PREFIX) return@withContext emptyList()
+        if (query.isEmpty() || query.length > MAX_PREFIX) return null
 
         val trie = if (russianLayout) russian else english
         val costs = if (russianLayout) russianCosts else englishCosts
-        val words = trie.words ?: return@withContext emptyList()
-        val frequencies = trie.frequencies ?: return@withContext emptyList()
-        val logFrequencies = trie.logFrequencies ?: return@withContext emptyList()
+        val words = trie.words ?: return null
+        val frequencies = trie.frequencies ?: return null
+        val logFrequencies = trie.logFrequencies ?: return null
 
         val previousKey = previousWord?.let { normalize(it, russianLayout) }?.takeIf { it.isNotEmpty() }
         val bigramNext = if (russianLayout) previousKey?.let { russianBigrams?.next(it) } else null
@@ -352,12 +483,7 @@ class PredictionEngine(
                 .thenByDescending { it.frequency }
                 .thenBy { it.word }
         )
-        val top = ArrayList(scored.take(SUGGESTION_LIMIT))
-        // Keep one real completion of what was typed in the panel when corrections fill it.
-        if (top.size == SUGGESTION_LIMIT && top.none { it.exact }) {
-            scored.firstOrNull { it.exact }?.let { top[SUGGESTION_LIMIT - 1] = it }
-        }
-        top.map { displayWord(it.word, russianLayout) }
+        return scored
     }
 
     /**
@@ -1165,6 +1291,16 @@ class PredictionEngine(
 
         const val MAX_COST = 4
         const val EXACT_CANDIDATES = 24
+        const val AUTOCORRECT_MIN_LENGTH = 3
+        const val AUTOCORRECT_KNOWN_MAX_LOG = 3.1f
+        const val AUTOCORRECT_KNOWN_MARGIN = 2.5f
+        const val AUTOCORRECT_SHORT_BUDGET = 2
+        const val AUTOCORRECT_BUDGET = 4
+        const val AUTOCORRECT_MIN_SCORE = 2.5f
+        const val AUTOCORRECT_MARGIN = 0.8f
+        const val AUTOCORRECT_POOL = 12
+        const val AUTOCORRECT_SHORT_LENGTH = 4
+        const val AUTOCORRECT_DISTANCE_WEIGHT = 0.4f
         const val VARIANT_CANDIDATES = 8
         const val MAX_TAP_VARIANTS = 3
         const val MAX_SPATIAL_SUBSTITUTIONS = 2

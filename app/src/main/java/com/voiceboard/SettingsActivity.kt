@@ -95,6 +95,7 @@ class SettingsActivity : AppCompatActivity() {
         binding.etDeepseekModel.setText(Prefs.deepseekModel(this))
         binding.swDeepseek.isChecked = Prefs.useDeepseek(this)
         binding.swAutoSpace.isChecked = Prefs.autoSpace(this)
+        binding.swAutocorrect.isChecked = Prefs.autocorrect(this)
         binding.etPrompt.setText(Prefs.prompt(this))
         binding.etMagicPrompt.setText(Prefs.magicPrompt(this))
 
@@ -122,6 +123,7 @@ class SettingsActivity : AppCompatActivity() {
                     .ifBlank { Prefs.DEFAULT_DEEPSEEK_MODEL })
             .putBoolean(Prefs.USE_DEEPSEEK, binding.swDeepseek.isChecked)
             .putBoolean(Prefs.AUTO_SPACE, binding.swAutoSpace.isChecked)
+            .putBoolean(Prefs.AUTOCORRECT, binding.swAutocorrect.isChecked)
             .putString(Prefs.LANGUAGE, languageCodes[index])
             .putString(Prefs.PROMPT, binding.etPrompt.text.toString().trim())
             .putString(Prefs.MAGIC_PROMPT, binding.etMagicPrompt.text.toString().trim())
