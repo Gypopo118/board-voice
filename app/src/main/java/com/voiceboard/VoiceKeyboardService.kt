@@ -22,9 +22,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
@@ -331,6 +334,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
 
     override fun onKeyDown(key: KeyboardCanvasView.Key) {
         if (!keyboard.isInstantKey(key)) return
+        completePendingSwipe()
         when (key.action) {
             KeyboardCanvasView.Action.LETTER -> typeLetter(key)
             KeyboardCanvasView.Action.BACKSPACE -> {
@@ -356,6 +360,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     }
 
     override fun onKeyAction(key: KeyboardCanvasView.Key) {
+        completePendingSwipe()
         when (key.action) {
             // Digits and punctuation next to the letters type on touch-up (see isInstantKey).
             KeyboardCanvasView.Action.LETTER -> typeLetter(key)
@@ -412,6 +417,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     // ------------------------------------------------------------------ cursor drag over space
 
     override fun onSpaceDragStart() {
+        completePendingSwipe()
         spaceDragApplied = 0
         spacing.reset()
     }
@@ -441,6 +447,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     }
 
     override fun onSuggestion(word: String) {
+        completePendingSwipe()
         pendingRevert = null
         val swipe = currentSwipeContext()
         val head = if (swipe != null) swipe.raw else readTrailingWord()
@@ -553,6 +560,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     }
 
     override fun onClipboard(text: String) {
+        completePendingSwipe()
         if (compoundEdit {
                 recordEdit {
                     spacing.commitRaw(text)
@@ -582,6 +590,9 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         layout: SwipeLayout
     ): Boolean {
         if (!::keyboard.isInitialized || !keyboard.swipeEnabled || keyboard.symbols) return false
+        // An edge swipe types no starter letter, so the previous swipe has not been completed by
+        // a key press yet.
+        completePendingSwipe()
         val language = layout.russian
         val lexicon = prediction.swipeLexicon(language)
         if (lexicon == null) {
@@ -597,23 +608,23 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         }
         // Without a starter letter typeLetter() never ran: learn the swiped word before this one.
         if (gesture.fromEdge && swipeWord != null && currentSwipeContext() != null) learnCurrentWord()
-        scope.launch {
-            val results = withContext(Dispatchers.Default) {
-                swipeEngine.decode(
-                    gesture, layout, lexicon, 3, prediction.swipeContext(previous, language)
-                )
-            }
+        val decoding = scope.async(Dispatchers.Default) {
+            swipeEngine.decode(
+                gesture, layout, lexicon, 3, prediction.swipeContext(previous, language)
+            )
+        }
+        val pending = PendingSwipe(decoding) { results ->
             // Deliberately no inputSession check here: a Compose field may restart its input
             // session while it animates the text. insertSwipeResult asks the fresh
             // currentInputConnection and verifies the draft (or the same field after a restart).
             if (!::keyboard.isInitialized ||
                 !keyboard.swipeEnabled || keyboard.symbols || keyboard.russian != language
             ) {
-                return@launch
+                return@PendingSwipe
             }
             if (results.isEmpty()) {
                 keyboard.showStatus(getString(R.string.swipe_not_recognized), false, 1_400L)
-                return@launch
+                return@PendingSwipe
             }
             try {
                 insertSwipeResult(
@@ -628,7 +639,52 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
                 // A dying InputConnection must not crash the keyboard; the starter letter stays.
             }
         }
+        pendingSwipe = pending
+        scope.launch {
+            val results = try {
+                decoding.await()
+            } catch (_: CancellationException) {
+                return@launch
+            }
+            pending.complete(results)
+        }
         return true
+    }
+
+    /**
+     * A swipe whose word is still being decoded. Its insertion checks that the starter letter is
+     * the last character in the field, so nothing may be typed before it lands: the next key, swipe
+     * or suggestion first completes it ([completePendingSwipe]). Without this, a quick next swipe
+     * typed its own starter letter first, the earlier word was dropped and only its first letter
+     * stayed in the text. Main thread only.
+     */
+    private inner class PendingSwipe(
+        val decoding: Deferred<List<SwipeEngine.Result>>,
+        private val apply: (List<SwipeEngine.Result>) -> Unit
+    ) {
+        private var done = false
+
+        fun complete(results: List<SwipeEngine.Result>) {
+            if (done) return
+            done = true
+            if (pendingSwipe === this) pendingSwipe = null
+            apply(results)
+        }
+    }
+
+    private var pendingSwipe: PendingSwipe? = null
+
+    /** Inserts a swipe that is still decoding before anything else changes the text. */
+    private fun completePendingSwipe() {
+        val pending = pendingSwipe ?: return
+        pendingSwipe = null
+        val results = try {
+            // Decoding takes a few milliseconds; waiting here keeps the text in typing order.
+            runBlocking { pending.decoding.await() }
+        } catch (_: Exception) {
+            return
+        }
+        pending.complete(results)
     }
 
     private data class SwipeInsertion(

@@ -2244,10 +2244,10 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
         /** Space-bar movement counts as the cursor gesture only when this much more sideways than up. */
         const val SPACE_CURSOR_RATIO = 1.5f
-        const val MAX_TRAIL_POINTS = 160
-        const val TRAIL_TTL_MILLIS = 250L
+        const val MAX_TRAIL_POINTS = 240
+        const val TRAIL_TTL_MILLIS = 400L
         const val TRAIL_FRAME_MILLIS = 16L
-        const val TRAIL_FADE_MILLIS = 220L
+        const val TRAIL_FADE_MILLIS = 300L
         const val PRESS_FADE_MILLIS = 180L
         const val PRESS_FADE_FRAME_MILLIS = 16L
         // Lowercase keeps the base text size; capitals use their own larger scale.

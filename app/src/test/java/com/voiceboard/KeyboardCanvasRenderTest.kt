@@ -224,8 +224,8 @@ class KeyboardCanvasRenderTest {
         move(view, next.center.x, next.center.y)
         assertTrue(view.activeTrailPointCount() > 0)
 
-        // TTL is 250 ms; while the finger is still down the old tail must disappear.
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+        // TTL is 400 ms; while the finger is still down the old tail must disappear.
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
         assertEquals(0, view.activeTrailPointCount())
 
         up(view, next.center.x, next.center.y)
