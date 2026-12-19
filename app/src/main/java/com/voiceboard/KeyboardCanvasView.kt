@@ -57,10 +57,23 @@ class KeyboardCanvasView(context: Context) : View(context) {
     class Hit(val key: Key, val rect: RectF, val center: PointF)
 
     interface Listener {
-        /** Fired on touch-down for fast keys (letters, punctuation, backspace, shift). */
+        /**
+         * Fired on touch-down for every key. Only [isInstantKey] keys (letters, Backspace, Shift)
+         * act on it; the rest act in [onKeyAction] on touch-up, so a swipe that starts on them can
+         * still cancel them.
+         */
         fun onKeyDown(key: Key)
 
-        /** Fired on touch-up for deferred keys (space, enter, layout, AC, history, clipboard, mic). */
+        /**
+         * A key that already acted on touch-down became the start of a swipe into the letters.
+         * Backspace uses it to restore the character it deleted.
+         */
+        fun onKeyCancelled(key: Key) {}
+
+        /**
+         * Fired on touch-up for deferred keys (space, enter, layout, comma, period, digits, AC,
+         * history, clipboard, mic).
+         */
         fun onKeyAction(key: Key)
 
         fun onKeyLongPress(key: Key)
@@ -1690,6 +1703,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 val now = SystemClock.uptimeMillis()
                 var trail = trails[id]
                 if (trail == null) {
+                    if (router.isEdgeSwipe(id)) startEdgeSwipe(id)
                     trail = SwipeTrail()
                     trail.add(router.startX(id), router.startY(id), now)
                     trails[id] = trail
@@ -1705,9 +1719,13 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 val startY = spaceStartY[id] ?: continue
                 val dx = x - startX
                 val dy = y - startY
-                if (!spaceDragging.contains(id)) {
-                    if (abs(dx) > slop && abs(dx) >= abs(dy)) {
+                if (!spaceDragging.contains(id) && !cancelledPointers.contains(id)) {
+                    // Clearly sideways (or downward) movement is the cursor. A diagonal that rises
+                    // toward the letters is left to the swipe detector: it cancels the space below
+                    // and starts a swipe once the finger reaches a letter.
+                    if (abs(dx) > slop && (abs(dx) >= abs(dy) * SPACE_CURSOR_RATIO || dy >= 0f)) {
                         spaceDragging.add(id)
+                        router.abortGesture(id)
                         listener?.onSpaceDragStart()
                     } else if (abs(dy) > slop) {
                         cancelledPointers.add(id)
@@ -1725,6 +1743,24 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 }
             }
         }
+    }
+
+    /**
+     * A touch that began on a key beside the letters turned into a swipe: that key must not act.
+     * Deferred keys are simply cancelled; Backspace already deleted on touch-down and is asked to
+     * restore. Shift keeps its effect, so sliding from Shift into the letters swipes a capitalised
+     * word, as in Gboard.
+     */
+    private fun startEdgeSwipe(id: Int) {
+        val hit = pointerHits[id] ?: return
+        if (hit.key.action == Action.BACKSPACE) {
+            listener?.onKeyUp(hit.key)
+            listener?.onKeyCancelled(hit.key)
+        }
+        spaceStartX.remove(id)
+        spaceStartY.remove(id)
+        pressedHits.remove(hit)
+        if (!pressedHits.contains(hit)) startPressFade(hit)
     }
 
     private fun handleUp(index: Int, event: MotionEvent) {
@@ -1759,7 +1795,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
                     listener?.onKeyAction(hit.key)
                 }
             } else if (!wasLongPressed && !wasCancelled && !isInstant(hit.key) &&
-                hitAt(x, y) === hit
+                (hitAt(x, y) === hit || isTypingKey(hit.key))
             ) {
                 listener?.onKeyAction(hit.key)
             }
@@ -1925,9 +1961,23 @@ class KeyboardCanvasView(context: Context) : View(context) {
     }
 
     private fun isInstant(key: Key) = when (key.action) {
-        Action.LETTER, Action.COMMA, Action.PERIOD, Action.BACKSPACE, Action.SHIFT -> true
+        // Letters are typed on touch-down: that letter is the starter of a swipe. Digits and
+        // punctuation around the letters wait for touch-up, so a swipe that starts on them by
+        // mistake types nothing extra. The symbols page has no swipe and keeps instant keys.
+        Action.LETTER -> symbols || key.label.length != 1 || key.label[0].isLetter()
+        Action.BACKSPACE, Action.SHIFT -> true
         else -> false
     }
+
+    /**
+     * Digits and punctuation used to act on touch-down; on touch-up they keep the same tolerance
+     * (the finger may roll a little off the key, up to the cancel margin checked while moving).
+     */
+    private fun isTypingKey(key: Key) =
+        key.action == Action.LETTER || key.action == Action.COMMA || key.action == Action.PERIOD
+
+    /** True when [key] acts on touch-down ([Listener.onKeyDown]) rather than on touch-up. */
+    fun isInstantKey(key: Key): Boolean = isInstant(key)
 
     // ------------------------------------------------------------------ clipboard touch
 
@@ -2191,6 +2241,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
         const val CLIPBOARD_ROW_STEP_DP = 46f
         const val CLIPBOARD_ROW_HEIGHT_DP = 40f
         const val LONG_PRESS_MILLIS = 330L
+
+        /** Space-bar movement counts as the cursor gesture only when this much more sideways than up. */
+        const val SPACE_CURSOR_RATIO = 1.5f
         const val MAX_TRAIL_POINTS = 160
         const val TRAIL_TTL_MILLIS = 250L
         const val TRAIL_FRAME_MILLIS = 16L

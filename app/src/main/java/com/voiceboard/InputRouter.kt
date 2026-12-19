@@ -11,6 +11,12 @@ import kotlin.math.sqrt
  * key. The latter keeps a tiny jitter inside one key from producing a word. A swipe keeps the
  * geometry snapshot it started on, so changing the layout with another finger cannot corrupt it.
  *
+ * A swipe may also start just outside the letters: on the space bar or another key of the bottom
+ * row, on Shift or Backspace beside the last letter row, or on the number row above. Such a touch
+ * is only an edge candidate. It becomes a swipe once it has travelled past the touch slop and
+ * entered a letter key, unless the host has claimed the pointer first (space-bar cursor, long
+ * press) with [abortGesture]. Its start is re-anchored on the letters: see [SwipeGesture.fromEdge].
+ *
  * The space-bar cursor gesture reads [totalDx] from the same traces; ordinary multi-touch taps are
  * untouched because each pointer has its own state.
  */
@@ -47,6 +53,16 @@ class InputRouter {
         var visitedOtherLetter = false
         var swipe = false
         var eligible = false
+
+        /** Went down on a non-letter key of the keyboard; may still become a swipe. */
+        var edgeCandidate = false
+        var edgeLayout: SwipeLayout? = null
+
+        /** Index of the first point inside a letter key, for an edge swipe. */
+        var entryPoint = -1
+
+        /** The host took this pointer over (cursor drag, long press): never a swipe. */
+        var blocked = false
 
         /** Adds a point unless it is practically identical to the previous one. */
         fun addPoint(x: Float, y: Float, time: Long) {
@@ -98,6 +114,10 @@ class InputRouter {
                             this.layout = layout
                             startLetter = key!!.label[0].lowercaseChar()
                             eligible = true
+                        } else if (key != null && keys.any { it.key === key }) {
+                            // A keyboard key next to the letters, not the toolbar or the strip.
+                            edgeCandidate = true
+                            edgeLayout = layout
                         }
                     }
                 }
@@ -138,11 +158,12 @@ class InputRouter {
                 if (trace.swipe && trace.visitedOtherLetter &&
                     startKey != null && startLayout != null
                 ) {
-                    return swipeSink?.onSwipeCompleted(
-                        SwipeGesture(trace.points.toFloatArray(), trace.times.toLongArray()),
-                        startKey,
-                        startLayout
-                    ) ?: false
+                    val gesture = if (trace.entryPoint >= 0) {
+                        edgeGesture(trace, startLayout)
+                    } else {
+                        SwipeGesture(trace.points.toFloatArray(), trace.times.toLongArray())
+                    }
+                    return swipeSink?.onSwipeCompleted(gesture, startKey, startLayout) ?: false
                 }
             }
 
@@ -158,7 +179,10 @@ class InputRouter {
         x: Float,
         y: Float
     ) {
-        if (!trace.eligible) return
+        if (!trace.eligible) {
+            promoteEdge(trace, keys, touchSlop, x, y)
+            return
+        }
         if (!trace.visitedOtherLetter) {
             val key = hitAt(keys, x, y)?.key
             if (isLetterKey(key) && key!!.label[0].lowercaseChar() != trace.startLetter) {
@@ -169,6 +193,67 @@ class InputRouter {
             trace.swipe = true
         }
     }
+
+    /**
+     * An edge touch becomes a swipe at the first letter key it enters after the touch slop. That
+     * letter is the anchor: it must differ from a later letter, exactly like a letter start.
+     */
+    private fun promoteEdge(
+        trace: Trace,
+        keys: List<KeyboardCanvasView.Hit>,
+        touchSlop: Float,
+        x: Float,
+        y: Float
+    ) {
+        if (!trace.edgeCandidate || trace.blocked) return
+        if (trace.travel <= touchSlop.coerceAtLeast(1f)) return
+        val key = hitAt(keys, x, y)?.key
+        if (!isLetterKey(key)) return
+        trace.eligible = true
+        trace.swipe = true
+        trace.startKey = key
+        trace.layout = trace.edgeLayout
+        trace.startLetter = key!!.label[0].lowercaseChar()
+        trace.entryPoint = (trace.points.size / 2 - 1).coerceAtLeast(0)
+    }
+
+    /**
+     * Maps the part of an edge swipe before it entered the letters onto the letter area. From below
+     * or above, the finger was aiming at the nearest letter row, so those points slide along that
+     * row (keeping their x). From the side (Shift, Backspace), the first letter entered is the start
+     * and the earlier points are dropped.
+     */
+    private fun edgeGesture(trace: Trace, layout: SwipeLayout): SwipeGesture {
+        var top = Float.MAX_VALUE
+        var bottom = -Float.MAX_VALUE
+        for (center in layout.letters.values) {
+            if (center.y < top) top = center.y
+            if (center.y > bottom) bottom = center.y
+        }
+        val half = layout.keyHeight / 2f
+        val count = trace.points.size / 2
+        val entry = trace.entryPoint.coerceIn(0, count - 1)
+        val fromBelow = trace.startY > bottom + half
+        val fromAbove = trace.startY < top - half
+        if (!fromBelow && !fromAbove) {
+            val path = FloatArray((count - entry) * 2)
+            for (index in entry until count) {
+                path[(index - entry) * 2] = trace.points[index * 2]
+                path[(index - entry) * 2 + 1] = trace.points[index * 2 + 1]
+            }
+            val times = LongArray(count - entry) { trace.times[entry + it] }
+            return SwipeGesture(path, times, fromEdge = true)
+        }
+        val path = trace.points.toFloatArray()
+        for (index in 0 until entry) {
+            val y = path[index * 2 + 1]
+            path[index * 2 + 1] = if (fromBelow) minOf(y, bottom) else maxOf(y, top)
+        }
+        return SwipeGesture(path, trace.times.toLongArray(), fromEdge = true)
+    }
+
+    /** True for a pointer that started outside the letters and became a swipe. */
+    fun isEdgeSwipe(pointerId: Int): Boolean = traces[pointerId]?.let { it.swipe && it.entryPoint >= 0 } == true
 
     fun isSwipeActive(pointerId: Int): Boolean = traces[pointerId]?.swipe == true
 
@@ -185,6 +270,7 @@ class InputRouter {
         traces[pointerId]?.let {
             it.eligible = false
             it.swipe = false
+            it.blocked = true
         }
     }
 

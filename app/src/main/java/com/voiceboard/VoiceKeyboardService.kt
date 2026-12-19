@@ -63,6 +63,9 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     private var swipeCandidates: List<String> = emptyList()
     private var swipeLeadingSpace = false
     private var lastSwipeAt = 0L
+
+    /** History entry of the deletion made by the current Backspace touch-down, if any. */
+    private var backspaceDownEntry: EditHistory.Entry? = null
     private var inputSession = 0
 
     /** Selection reported by the editor; the spacebar drag moves the caret inside the text. */
@@ -327,12 +330,13 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     // ------------------------------------------------------------------ keyboard callbacks
 
     override fun onKeyDown(key: KeyboardCanvasView.Key) {
+        if (!keyboard.isInstantKey(key)) return
         when (key.action) {
             KeyboardCanvasView.Action.LETTER -> typeLetter(key)
-            KeyboardCanvasView.Action.COMMA -> recordEdit { insertPunctuation(",") }
-            KeyboardCanvasView.Action.PERIOD -> recordEdit { insertPunctuation(".") }
             KeyboardCanvasView.Action.BACKSPACE -> {
+                val before = editHistory.peekUndo()
                 deleteOnce()
+                backspaceDownEntry = editHistory.peekUndo().takeIf { it != null && it !== before }
                 startBackspaceRepeat()
             }
             KeyboardCanvasView.Action.SHIFT -> pressShift()
@@ -340,8 +344,23 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         }
     }
 
+    /**
+     * Backspace went down at the edge of the letters and the finger slid on into a swipe: put back
+     * the character that touch-down deleted, but only if that deletion is still the last edit.
+     */
+    override fun onKeyCancelled(key: KeyboardCanvasView.Key) {
+        if (key.action != KeyboardCanvasView.Action.BACKSPACE) return
+        val entry = backspaceDownEntry ?: return
+        backspaceDownEntry = null
+        if (editHistory.peekUndo() === entry) performUndo()
+    }
+
     override fun onKeyAction(key: KeyboardCanvasView.Key) {
         when (key.action) {
+            // Digits and punctuation next to the letters type on touch-up (see isInstantKey).
+            KeyboardCanvasView.Action.LETTER -> typeLetter(key)
+            KeyboardCanvasView.Action.COMMA -> recordEdit { insertPunctuation(",") }
+            KeyboardCanvasView.Action.PERIOD -> recordEdit { insertPunctuation(".") }
             KeyboardCanvasView.Action.SPACE -> recordEdit { commitSpace() }
             KeyboardCanvasView.Action.SYMBOLS -> {
                 keyboard.toggleSymbols()
@@ -571,8 +590,13 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         }
         val startSession = inputSession
         val startPackage = currentInputEditorInfo?.packageName
-        // The starter letter is already in the field: the word before it is the context.
-        val previous = readContext(WORD_CONTEXT_LOOKBACK)?.let { wordBefore(it, trailingWord(it)) }
+        // After a letter start the starter letter is already in the field and the context is the
+        // word before it. An edge swipe typed nothing yet: the context is the last word itself.
+        val previous = readContext(WORD_CONTEXT_LOOKBACK)?.let {
+            wordBefore(it, if (gesture.fromEdge) "" else trailingWord(it))
+        }
+        // Without a starter letter typeLetter() never ran: learn the swiped word before this one.
+        if (gesture.fromEdge && swipeWord != null && currentSwipeContext() != null) learnCurrentWord()
         scope.launch {
             val results = withContext(Dispatchers.Default) {
                 swipeEngine.decode(
@@ -596,8 +620,10 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
                     results,
                     startKey,
                     sessionChanged = startSession != inputSession,
-                    startPackage = startPackage
+                    startPackage = startPackage,
+                    fromEdge = gesture.fromEdge
                 )
+                if (gesture.fromEdge) currentPreviousWord = previous
             } catch (_: Exception) {
                 // A dying InputConnection must not crash the keyboard; the starter letter stays.
             }
@@ -618,7 +644,8 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         results: List<SwipeEngine.Result>,
         startKey: KeyboardCanvasView.Key,
         sessionChanged: Boolean,
-        startPackage: String?
+        startPackage: String?,
+        fromEdge: Boolean = false
     ) {
         val startLetter = startKey.label[0].lowercaseChar()
         val sameField = startPackage != null && currentInputEditorInfo?.packageName == startPackage
@@ -627,15 +654,20 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         val applied = compoundEdit { connection ->
             if (!connection.getSelectedText(0).isNullOrEmpty()) return@compoundEdit null
             val firstRaw = textBefore(connection, 1)
-            val starterPresent =
+            // An edge swipe never typed a starter; a matching last character is the user's text.
+            val starterPresent = !fromEdge &&
                 firstRaw.length == 1 && firstRaw[0].lowercaseChar() == startLetter
             if (!starterPresent) {
                 // A reactive field may rebuild its text during the insertion animation and drop
                 // even the starter letter. If this is still the same field, insert the decoded
-                // word instead of leaving the user with an empty input box.
-                if (!sessionChanged || !sameField) return@compoundEdit null
+                // word instead of leaving the user with an empty input box. An edge swipe always
+                // inserts the whole word here.
+                if (!fromEdge && (!sessionChanged || !sameField)) return@compoundEdit null
                 val context = textBefore(connection, AUTO_CAP_LOOKBACK)
-                val capitalize = AutoCapPolicy.shouldCapitalizeAfter(context)
+                // Shift (one-shot, automatic at a sentence start, or pressed by starting the swipe
+                // on Shift) decides the capital for an edge swipe.
+                val capitalize = if (fromEdge) oneShotShift || caps
+                else AutoCapPolicy.shouldCapitalizeAfter(context)
                 val topWord = results.first().word
                 val cased = SwipeTextPolicy.caseWord(
                     prediction.displayWord(topWord, russianLayout), caps, capitalize
