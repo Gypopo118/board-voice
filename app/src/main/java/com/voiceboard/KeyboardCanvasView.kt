@@ -1878,8 +1878,13 @@ class KeyboardCanvasView(context: Context) : View(context) {
         handler.postDelayed(task, LONG_PRESS_MILLIS)
     }
 
-    /** Key under a touch-down point, using the same near-miss mapping as tap handling. */
-    private fun hitKeyAt(x: Float, y: Float): Key? = hitAt(x, y)?.key
+    /**
+     * Key under a touch-down point, resolved exactly like tap handling: near-miss mapping and the
+     * touch model. The swipe detector must start on the very letter that touch-down types: when
+     * the touch model moved a border tap to the neighbour, a swipe kept the geometric key, its
+     * starter check failed, and only the typed first letter stayed in the field.
+     */
+    private fun hitKeyAt(x: Float, y: Float): Key? = hitAt(x, y)?.let { resolveLetterHit(it, x, y) }?.key
 
     /**
      * Letter taps go through the touch model: the learned finger offset is removed and, near a key

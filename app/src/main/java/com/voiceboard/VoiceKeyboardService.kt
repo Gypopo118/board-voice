@@ -67,6 +67,9 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
     private var swipeLeadingSpace = false
     private var lastSwipeAt = 0L
 
+    /** Letter typed by the latest letter touch-down: the starter of a swipe that follows it. */
+    private var lastTypedStarter: Char? = null
+
     /** History entry of the deletion made by the current Backspace touch-down, if any. */
     private var backspaceDownEntry: EditHistory.Entry? = null
     private var inputSession = 0
@@ -711,8 +714,11 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
             if (!connection.getSelectedText(0).isNullOrEmpty()) return@compoundEdit null
             val firstRaw = textBefore(connection, 1)
             // An edge swipe never typed a starter; a matching last character is the user's text.
-            val starterPresent = !fromEdge &&
-                firstRaw.length == 1 && firstRaw[0].lowercaseChar() == startLetter
+            // The starter is the letter the swipe started on, or the letter touch-down actually
+            // typed if the two ever disagree.
+            val last = if (firstRaw.length == 1) firstRaw[0].lowercaseChar() else null
+            val starterPresent = !fromEdge && last != null &&
+                (last == startLetter || last == lastTypedStarter)
             if (!starterPresent) {
                 // A reactive field may rebuild its text during the insertion animation and drop
                 // even the starter letter. If this is still the same field, insert the decoded
@@ -962,6 +968,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
             pendingLetterEntry = finishHistoryEdit(start)
         }
         starterLetterInsertedSpace = insertedSpace
+        lastTypedStarter = key.label.singleOrNull()?.lowercaseChar()
         recordTap(key, start?.context)
     }
 
