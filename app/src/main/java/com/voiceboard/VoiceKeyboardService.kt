@@ -26,6 +26,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -599,8 +600,23 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         val language = layout.russian
         val lexicon = prediction.swipeLexicon(language)
         if (lexicon == null) {
+            // Android may have restarted the keyboard after a long pause and the dictionaries are
+            // still loading (about a second). Keep the swipe and decode it as soon as they are
+            // ready instead of leaving only its first letter.
             keyboard.showStatus(getString(R.string.status_dictionary_loading), false, 1_400L)
-            return false
+            val session = inputSession
+            scope.launch {
+                val deadline = SystemClock.uptimeMillis() + DICTIONARY_WAIT_MS
+                while (prediction.swipeLexicon(language) == null &&
+                    SystemClock.uptimeMillis() < deadline
+                ) {
+                    delay(50L)
+                }
+                if (session == inputSession && prediction.swipeLexicon(language) != null) {
+                    onSwipe(gesture, startKey, layout)
+                }
+            }
+            return true
         }
         val startSession = inputSession
         val startPackage = currentInputEditorInfo?.packageName
@@ -2049,6 +2065,7 @@ class VoiceKeyboardService : InputMethodService(), KeyboardCanvasView.Listener {
         const val WORD_DELETE_AFTER_MILLIS = 1_500L
         const val STATUS_MESSAGE_MILLIS = 2_600L
         const val SWIPE_BACKSPACE_WINDOW_MS = 5_000L
+        const val DICTIONARY_WAIT_MS = 4_000L
         const val OWN_SELECTION_WINDOW_MS = 800L
         const val TOUCH_OFFSETS = "touch_offsets.tsv"
 
